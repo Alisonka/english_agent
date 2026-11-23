@@ -33,7 +33,7 @@ from pydantic import ValidationError
 from english_agent.composer import compose_exercises
 from english_agent.content import content_key
 from english_agent.day_plan import frontier_known
-from english_agent.diagnostician import diagnose
+from english_agent.diagnostician import diagnose, readable_errors
 from english_agent.examiner import exam_pool
 from english_agent.llm import ChatLLM, LLMError, LLMWriteError, ToolCall, tool_schema
 from english_agent.llm.agent_loop import Budget, Finish, MeteredLLM, ToolError, run_subagent, run_tool_loop
@@ -47,6 +47,7 @@ from english_agent.models.plan import DayPlan, StepChoice
 from english_agent.models.storage import LearnerRecord
 from english_agent.pipeline import Runtime
 from english_agent.policies import PolicyContext, TaughtTopic, check_plan, dry_run, return_day
+from english_agent.profile import current_reflection, save_reflection
 from english_agent.progression import TopicProgress, is_done, topic_progress
 from english_agent.storage import (
     EvidenceRepo,
@@ -389,6 +390,12 @@ class _Session:
         assert llm is not None
         learner, now = self.learner, self.now
         inputs = await self.runtime.stores.profiles.inputs(learner.id, now, window_days=14)
+        latest = await self.runtime.stores.profiles.latest(learner.id)
+        known = current_reflection(latest.profile if latest is not None else None, now)
+        errors = readable_errors(inputs)
+        if known is not None and errors and known.until_error_id >= max(error.id for error in errors):
+            # Nothing new since the last diagnosis: no subagent call, no second bill for the same answer.
+            return {"reused": True, **known.model_dump(mode="json", include={"focus_points", "notes_ru"})}
         accuracy = await self.runtime.stores.cards.item_accuracy(learner.id, list(inputs.items))
 
         async def run() -> dict[str, Any]:
@@ -403,6 +410,8 @@ class _Session:
                 graph=default_graph(),
                 question=question or None,
             )
+            if not self.shadow:
+                await save_reflection(self.runtime.stores, learner.id, found, now)
             return found.model_dump(mode="json", include={"focus_points", "notes_ru"})
 
         return await run_subagent(self.budget, "diagnostician", run)

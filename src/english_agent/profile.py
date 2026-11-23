@@ -148,6 +148,15 @@ async def refresh_profile(
     return await profiles.append(learner_id, profile)
 
 
+async def save_reflection(stores: Stores, learner_id: int, reflection: Reflection, now: datetime) -> None:
+    """Store a diagnosis made outside the profile refresh, so the grader and the Planner read it too."""
+    latest = await stores.profiles.latest(learner_id)
+    inputs = await stores.profiles.inputs(learner_id, now, window_days=PROFILE_WINDOW_DAYS)
+    profile = build_profile(inputs.model_copy(update={"reflection": reflection}))
+    if latest is None or not latest.profile.same_as(profile):
+        await stores.profiles.append(learner_id, profile)
+
+
 async def _reflect(
     stores: Stores,
     learner_id: int,
