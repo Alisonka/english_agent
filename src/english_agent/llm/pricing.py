@@ -24,10 +24,11 @@ class ModelPrice:
 
 
 # Anthropic first-party list prices (prompts up to 100k tokens; Haiku 5.5 costs more above that,
-# which these short prompts never reach). Cache write = 5-minute TTL (1.25x input), read = 0.1x input.
+# which these short prompts never reach). Cache write = 5-minute TTL (1.25x input).
 PRICING: dict[str, ModelPrice] = {
     "claude-haiku-5-5": ModelPrice(input=0.10, output=0.50, cache_write=0.125, cache_read=0.01),
-    "claude-sonnet-5-5": ModelPrice(input=2.00, output=10.00, cache_write=2.50, cache_read=0.20),
+    "claude-sonnet-5-5": ModelPrice(input=2.00, output=10.00, cache_write=2.50, cache_read=0.10),
+    "claude-opus-5-5": ModelPrice(input=4.00, output=20.00, cache_write=5.00, cache_read=0.20),
 }
 
 _PER_MILLION = 1_000_000

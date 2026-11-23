@@ -131,3 +131,10 @@ async def test_a_subagent_failure_or_the_subagent_cap_is_a_tool_error() -> None:
     with pytest.raises(ToolError, match="2 subagent calls"):
         await run_subagent(budget, "diagnostician", ok)
     assert budget.subagent_calls == 2
+
+
+async def test_a_model_without_a_price_stops_the_budget() -> None:
+    budget = Budget(max_calls=10, max_cost_usd=1.0)
+    budget.charge(AssistantTurn(content="x", usage=Usage(input_tokens=10, cost_usd=None)))
+    with pytest.raises(BudgetExceeded, match="no price"):
+        budget.check()
