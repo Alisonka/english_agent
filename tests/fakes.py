@@ -1097,6 +1097,11 @@ class FakePlans:
         )
         return True
 
+    async def record_trajectory(self, learner_id: int, day: date, trajectory: list[dict[str, Any]]) -> None:
+        current = self.records.get((learner_id, day))
+        if current is not None and current.state in ("pending", "running"):
+            self.records[(learner_id, day)] = current.model_copy(update={"trajectory": trajectory})
+
     async def commit(
         self, plan: DayPlan, *, trajectory: list[dict[str, Any]] | None = None, now: datetime
     ) -> DayPlanRecord:
@@ -1110,7 +1115,7 @@ class FakePlans:
             plan_date=plan.plan_date,
             state="committed" if plan.source == "agent" else "fallback",
             plan=plan,
-            trajectory=trajectory,
+            trajectory=trajectory if trajectory is not None else (current.trajectory if current else None),
             created_at=now,
             committed_at=now,
         )

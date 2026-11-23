@@ -16,6 +16,7 @@ from english_agent.storage import (
     EvidenceRepo,
     KnowledgeRepo,
     LearnerRepo,
+    LessonRepo,
     MentorMemoryRepo,
     PlanRepo,
     SessionFactory,
@@ -125,11 +126,19 @@ async def test_a_refused_plan_comes_back_with_its_rule_and_is_fixed(sessions: Se
 async def test_without_new_evidence_no_model_is_called(sessions: SessionFactory, lesson: Lesson) -> None:
     runtime, repos, _ = await setup(sessions, lesson)
     quiet = await LearnerRepo(sessions).get_or_create("43", "A2")
+    await LessonRepo(sessions).record_sent(quiet.id, date(2026, 11, 3), lesson, [2], curriculum_version=1)
 
     assert await session(runtime, repos, quiet, ScriptedLLM([])) == "no_new_evidence"
     record = await runtime.stores.plans.get(quiet.id, DAY)
-    assert record is not None and record.state == "fallback" and record.plan is not None
-    assert record.plan.source == "fallback"
+    assert record is not None and record.state == "running" and record.plan is None  # the morning plans it
+
+
+async def test_no_session_before_the_days_lesson_went_out(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, _ = await setup(sessions, lesson)
+    late = await LearnerRepo(sessions).get_or_create("44", "A2")
+
+    assert await session(runtime, repos, late, ScriptedLLM([])) == "today_not_sent"
+    assert await runtime.stores.plans.get(late.id, DAY) is None
 
 
 async def test_running_out_of_steps_falls_back_and_keeps_the_trace(sessions: SessionFactory, lesson: Lesson) -> None:
@@ -138,8 +147,8 @@ async def test_running_out_of_steps_falls_back_and_keeps_the_trace(sessions: Ses
 
     assert await session(runtime, repos, learner, llm) == "fallback"
     record = await runtime.stores.plans.get(learner.id, DAY)
-    assert record is not None and record.state == "fallback" and record.trajectory is not None
-    assert len(record.trajectory) == 3
+    assert record is not None and record.state == "running" and record.plan is None
+    assert record.trajectory is not None and len(record.trajectory) == 3
 
 
 async def test_the_budget_stops_a_session_and_the_fallback_plans(sessions: SessionFactory, lesson: Lesson) -> None:
@@ -161,7 +170,7 @@ async def test_in_shadow_mode_the_fallback_runs_and_the_mentors_plan_is_kept(
 
     assert await session(runtime, repos, learner, llm) == "shadow"
     record = await runtime.stores.plans.get(learner.id, DAY)
-    assert record is not None and record.plan is not None and record.plan.source == "fallback"
+    assert record is not None and record.state == "running" and record.plan is None  # the morning's policy runs
     assert record.trajectory is not None and record.trajectory[-1]["shadow_plan"]["day_type"] == "review_day"
 
 

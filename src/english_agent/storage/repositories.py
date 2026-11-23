@@ -348,6 +348,8 @@ class PlanStore(Protocol):
 
     async def start(self, learner_id: int, day: date) -> bool: ...
 
+    async def record_trajectory(self, learner_id: int, day: date, trajectory: list[dict[str, Any]]) -> None: ...
+
     async def commit(
         self, plan: DayPlan, *, trajectory: list[dict[str, Any]] | None = None, now: datetime
     ) -> DayPlanRecord: ...
@@ -1939,16 +1941,32 @@ class PlanRepo:
         async with session_scope(self._sessions) as session:
             return await session.scalar(statement) is not None
 
+    async def record_trajectory(self, learner_id: int, day: date, trajectory: list[dict[str, Any]]) -> None:
+        """Keep the trace of a session that ended without a plan; the day stays open for the morning."""
+        async with session_scope(self._sessions) as session:
+            await session.execute(
+                update(DayPlanRow)
+                .where(
+                    DayPlanRow.learner_id == learner_id,
+                    DayPlanRow.plan_date == day,
+                    DayPlanRow.state.in_(("pending", "running")),
+                )
+                .values(trajectory=trajectory)
+            )
+
     async def commit(
         self, plan: DayPlan, *, trajectory: list[dict[str, Any]] | None = None, now: datetime
     ) -> DayPlanRecord:
-        """Fix the plan for its day; a day already committed keeps its plan (a replayed commit is a no-op)."""
+        """Fix the plan for its day; a day already committed keeps its plan (a replayed commit is a no-op).
+
+        Without a `trajectory`, the trace of an earlier session for the day stays.
+        """
         state = "committed" if plan.source == "agent" else "fallback"
         values = {"state": state, "plan": plan.model_dump(mode="json"), "trajectory": trajectory, "committed_at": now}
         statement = insert(DayPlanRow).values(learner_id=plan.learner_id, plan_date=plan.plan_date, **values)
         statement = statement.on_conflict_do_update(
             index_elements=["learner_id", "plan_date"],
-            set_=values,
+            set_={key: value for key, value in values.items() if key != "trajectory" or trajectory is not None},
             where=DayPlanRow.state.in_(("pending", "running")),
         )
         async with session_scope(self._sessions) as session:
