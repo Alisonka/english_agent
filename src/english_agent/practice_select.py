@@ -166,6 +166,30 @@ def assemble_quiz(
     return PracticeBlock(kind="quiz", questions=chosen)
 
 
+def assemble_review_quiz(
+    picks: list[tuple[Pick, StepBank]],
+    size: int,
+    *,
+    asked: AskedHistory | None = None,
+    rng: random.Random | None = None,
+) -> PracticeBlock:
+    """A quiz of a day without a step: up to `size` questions, one per pick in turn, best picks first."""
+    history = asked.questions if asked is not None else {}
+    rng = rng or random.Random()
+    used: set[str] = set()
+    chosen: list[AssembledQuestion] = []
+    while len(chosen) < size:
+        before = len(chosen)
+        for pick, bank in picks:
+            if len(chosen) < size:
+                chosen += _pick_questions(
+                    bank, 1, pick.source, pick.reason, own_only=True, asked=history, used=used, rng=rng
+                )
+        if len(chosen) == before:
+            break
+    return PracticeBlock(kind="quiz", questions=chosen)
+
+
 def _pick_sentences(
     bank: StepBank,
     count: int,

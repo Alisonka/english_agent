@@ -45,6 +45,8 @@ from english_agent.models.plan import DayPlan, StepChoice
 from english_agent.models.schedule import local_now
 from english_agent.models.storage import ErrorRecord, ItemAccuracy, LearnerRecord, LessonContentRecord
 from english_agent.planning import lesson_due
+from english_agent.policies import quiz_size_for
+from english_agent.practice import deliver_review_day
 from english_agent.profile import current_reflection, weak_points_for_topic
 from english_agent.progression import NextStep, TopicProgress, is_done, reteach_candidate, topic_progress
 from english_agent.research.sitemaps import SitemapCache
@@ -265,11 +267,15 @@ async def run_lesson_for_learner(
             span.set_attribute("plan.day_type", plan.day_type)
             if plan.day_type == "exam":
                 if send:
-                    await start_exam(stores, sender, learner, plan.exam_topic_ids, today)
+                    exam = await start_exam(stores, sender, learner, plan.exam_topic_ids, today)
+                    started = exam is not None or await stores.exams.last_exam_on(learner.id) == today
+                    await _practice_day(runtime, learner, level, curriculum, plan, today, now, quiz=not started)
                 return OK
             choice, brief = await _executable_step(runtime, level, curriculum, plan)
             if choice is None:
                 log.info("the plan for %s sends no step (%s)", today.isoformat(), plan.day_type)
+                if send:
+                    await _practice_day(runtime, learner, level, curriculum, plan, today, now)
                 return OK
             found = _step_of(curriculum, choice, brief)
             if found is None:
@@ -356,6 +362,42 @@ async def run_lesson_for_learner(
         except SQLAlchemyError as error:
             log.warning("could not record the item for %s: %s", step.item_key, error)
         return OK
+
+
+async def _practice_day(
+    runtime: Runtime,
+    learner: LearnerRecord,
+    level: Cefr,
+    curriculum: Curriculum,
+    plan: DayPlan,
+    today: date,
+    now: datetime,
+    *,
+    quiz: bool = True,
+) -> None:
+    """Close a day without a step and, unless `quiz` is off, send its review quiz; a send failure is logged."""
+    stores = runtime.stores
+    day_type = plan.fallback.day_type if plan.step is not None and plan.fallback is not None else plan.day_type
+    record = await stores.lessons.record_practice_day(
+        learner.id, today, day_type=day_type, cefr=level, curriculum_version=curriculum.version
+    )
+    if not quiz or record.topic_id != day_type:  # an earlier row of the day is left alone
+        return
+    try:
+        await deliver_review_day(
+            runtime.sender,
+            stores,
+            learner,
+            record,
+            now,
+            size=quiz_size_for(plan.practice.quiz_size, light=day_type == "light_day"),
+            intro=plan.explanation_ru if plan.step is None else "",  # a fallback branch is not what it explains
+        )
+    except TelegramForbiddenError as error:
+        log.info("chat blocked the bot, deactivating: %s", error)
+        await stores.learners.deactivate(learner.telegram_chat_id, "blocked")
+    except TelegramError as error:
+        log.error("telegram error on the review day: %s", error)
 
 
 async def _day_plan(

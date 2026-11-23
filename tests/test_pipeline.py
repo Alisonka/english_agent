@@ -472,6 +472,9 @@ async def test_a_plan_without_a_step_sends_no_lesson(
     await run_tick(stores, msk(9, 0))
 
     assert generated == [] and sent == []
+    state = (await stores.lessons.states([(learner.id, START)]))[(learner.id, START)]
+    assert state.status == "skipped"  # the day is closed: the scheduler does not offer it every minute
+    assert await stores.lessons.sent_steps(learner.id, "A2") == []  # and it is no part of the course
 
 
 async def test_tick_serves_every_learner_on_their_own_schedule(

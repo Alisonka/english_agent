@@ -227,6 +227,25 @@ class FakeLessons:
             message_ids=[],
         )
 
+    async def record_practice_day(
+        self, learner_id: int, day: date, *, day_type: str, cefr: Cefr, curriculum_version: int | None
+    ) -> LessonRecord:
+        if (learner_id, day) in self.rows:
+            return self.rows[(learner_id, day)]
+        return self._save(
+            learner_id,
+            day,
+            topic_id=day_type,
+            cefr=cefr,
+            curriculum_version=curriculum_version,
+            status="skipped",
+            payload=None,
+            payload_kind="lesson",
+            schema_version=SCHEMA_VERSIONS["lesson"],
+            error=None,
+            message_ids=[],
+        )
+
     async def list_sent(self) -> list[LessonRecord]:
         sent = (record for record in self.rows.values() if record.status == "sent")
         return sorted(sent, key=lambda record: (record.lesson_date, record.id))

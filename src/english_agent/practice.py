@@ -14,6 +14,7 @@ last `ASKED_WINDOW` are avoided while a bank has others.
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import random
 from collections.abc import Callable
@@ -41,6 +42,7 @@ from english_agent.planning import practice_due
 from english_agent.practice_select import (
     StepBank,
     assemble_quiz,
+    assemble_review_quiz,
     assemble_translation,
     bank_from_lesson,
     bank_from_record,
@@ -324,6 +326,70 @@ async def deliver_practice_for(
             message_ids = [await sender.send_text(chat_id, text, reply_markup=reply_markup)]
     await stores.practice.mark_sent(delivery.id, message_ids)
     return kind
+
+
+async def deliver_review_day(
+    sender: Sender,
+    stores: Stores,
+    learner: LearnerRecord,
+    record: LessonRecord,
+    now: datetime,
+    *,
+    size: int,
+    intro: str = "",
+    rng: random.Random | None = None,
+) -> int:
+    """The quiz of a day without a step, from the learner's own cards; how many questions went out.
+
+    `record` is the day's row (`LessonStore.record_practice_day`): the block is claimed on it, once.
+    """
+    rng = rng or random.Random()
+    cards = await stores.cards.memory(learner.id, now)
+    accuracy = await stores.cards.item_accuracy(learner.id, [card.item_id for card in cards])
+    candidates = [
+        Candidate(
+            item_id=card.item_id,
+            item_key=card.item_key,
+            same_topic=False,
+            due_at=card.due_at,
+            retrievability=card.retrievability,
+            accuracy=accuracy.get(card.item_id),
+        )
+        for card in cards
+    ]
+    latest = await stores.profiles.latest(learner.id)
+    reflection = current_reflection(latest.profile if latest is not None else None, now)
+    focus = reflection.focus_keys if reflection is not None else frozenset()
+    picks: list[tuple[Pick, StepBank]] = []
+    for pick in plan_quiz(candidates, now, focus=focus).reviews[: size + _EXTRA_LOOKUPS]:
+        if len(picks) >= size:
+            break
+        taught = await stores.lessons.taught_step(learner.id, pick.candidate.item_key)
+        bank = bank_from_record(taught, pick.candidate.item_id) if taught is not None else None
+        if bank is not None and bank.own_questions:
+            picks.append((pick, bank))
+    asked = await stores.practice.asked(learner.id, now - ASKED_WINDOW)
+    block = await _with_probes(stores, learner, record, assemble_review_quiz(picks, size, asked=asked, rng=rng))
+    chat_id = learner.telegram_chat_id
+    if not block.questions:
+        if intro:
+            await sender.send_text(chat_id, html.escape(intro, quote=False))
+        return 0
+    provenance = build_provenance(component="planner", schema_version=SCHEMA_VERSIONS["practice_block"])
+    block = block.model_copy(
+        update={"provenance": provenance, "profile_version": latest.version if latest is not None else None}
+    )
+    delivery = await stores.practice.claim_delivery(
+        record.id, "quiz", len(block.questions), payload=block.model_dump(mode="json")
+    )
+    if delivery is None:
+        return 0
+    message_ids: list[int] = []
+    if intro:
+        message_ids.append(await sender.send_text(chat_id, html.escape(intro, quote=False)))
+    message_ids += await _send_quiz(sender, stores.practice, delivery.id, chat_id, "Review", block, rng)
+    await stores.practice.mark_sent(delivery.id, message_ids)
+    return len(block.questions)
 
 
 async def deliver_practice_to(
