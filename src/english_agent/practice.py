@@ -27,6 +27,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from english_agent.config import Settings
 from english_agent.items import core_item_from_lesson, step_item_from
 from english_agent.logs import bind
+from english_agent.models.plan import PracticeDirective
 from english_agent.models.practice import QuizQuestion
 from english_agent.models.schedule import local_now
 from english_agent.models.storage import (
@@ -40,6 +41,7 @@ from english_agent.models.storage import (
 from english_agent.planner import Candidate, Pick, plan_quiz, plan_translation
 from english_agent.planning import practice_due
 from english_agent.practice_select import (
+    TODAY_QUESTIONS,
     StepBank,
     assemble_quiz,
     assemble_review_quiz,
@@ -145,12 +147,20 @@ async def _send_quiz(
 MAX_PROBES = 2
 
 
+async def _directive(stores: Stores, learner_id: int, day: date) -> PracticeDirective:
+    """What the day's committed plan asks of its practice; the defaults when it has no plan."""
+    day_plan = await stores.plans.get(learner_id, day)
+    return day_plan.plan.practice if day_plan is not None and day_plan.plan is not None else PracticeDirective()
+
+
 async def _with_probes(
-    stores: Stores, learner: LearnerRecord, record: LessonRecord, block: PracticeBlock
+    stores: Stores, learner: LearnerRecord, directive: PracticeDirective, block: PracticeBlock
 ) -> PracticeBlock:
-    """The day plan's probe questions take the last review slots (today's questions stay)."""
-    day_plan = await stores.plans.get(learner.id, record.lesson_date)
-    keys = day_plan.plan.practice.probe_question_keys if day_plan is not None and day_plan.plan is not None else []
+    """The day plan's probe questions take the last review slots (today's questions stay).
+
+    With no review slot left they join the quiz, unless that would pass the plan's `quiz_size`.
+    """
+    keys = directive.probe_question_keys
     found = [e for e in await stores.exercises.get(keys[:MAX_PROBES]) if e.learner_id in (None, learner.id)]
     if not found:
         return block
@@ -160,10 +170,10 @@ async def _with_probes(
     ]
     questions = list(block.questions)
     for probe in probes:
-        replaceable = [n for n, question in enumerate(questions) if question.source != "today"]
+        replaceable = [n for n, q in enumerate(questions) if q.source != "today" and q.reason != "probe"]
         if replaceable:
             questions[replaceable[-1]] = probe
-        else:
+        elif directive.quiz_size is None or len(questions) < directive.quiz_size:
             questions.append(probe)
     return block.model_copy(update={"questions": questions})
 
@@ -289,18 +299,24 @@ async def deliver_practice_for(
     today_bank = day.today
     rng = rng or random.Random()
     asked = await stores.practice.asked(learner.id, now - ASKED_WINDOW)
+    directive = await _directive(stores, learner.id, record.lesson_date)
+    focus = day.focus | frozenset(directive.focus_item_keys)
     if kind == "quiz":
-        plan = plan_quiz(day.candidates, now, focus=day.focus)
+        plan = plan_quiz(day.candidates, now, focus=focus)
         picks = [plan.previous] if plan.previous is not None else []
+        slots = plan.review_slots
+        if directive.quiz_size is not None:  # the plan's size decides how many reviews fit beside today's
+            room = max(0, directive.quiz_size - TODAY_QUESTIONS)
+            picks = picks[:room]
+            slots = min(len(plan.reviews), room - len(picks))
         chosen = await _banks_for(stores, learner, day, picks, len(picks), lambda bank: bool(bank.own_questions))
-        chosen += await _banks_for(
-            stores, learner, day, plan.reviews, plan.review_slots, lambda bank: bool(bank.own_questions)
-        )
-        block = await _with_probes(stores, learner, record, assemble_quiz(today_bank, chosen, asked=asked, rng=rng))
+        chosen += await _banks_for(stores, learner, day, plan.reviews, slots, lambda bank: bool(bank.own_questions))
+        assembled = assemble_quiz(today_bank, chosen, asked=asked, rng=rng, size=directive.quiz_size)
+        block = await _with_probes(stores, learner, directive, assembled)
         item_count = len(block.questions)
     else:
         wrong = await stores.practice.wrong_quiz_items(record.id)
-        ranked = plan_translation(day.candidates, now, wrong_today=wrong, focus=day.focus)
+        ranked = plan_translation(day.candidates, now, wrong_today=wrong, focus=focus)
         other = await _banks_for(stores, learner, day, ranked, 1, lambda bank: bool(bank.sentences))
         block = assemble_translation(today_bank, other[0] if other else None, asked=asked, rng=rng)
         item_count = len(block.sentences)
@@ -359,7 +375,8 @@ async def deliver_review_day(
     ]
     latest = await stores.profiles.latest(learner.id)
     reflection = current_reflection(latest.profile if latest is not None else None, now)
-    focus = reflection.focus_keys if reflection is not None else frozenset()
+    directive = await _directive(stores, learner.id, record.lesson_date)
+    focus = (reflection.focus_keys if reflection is not None else frozenset()) | frozenset(directive.focus_item_keys)
     picks: list[tuple[Pick, StepBank]] = []
     for pick in plan_quiz(candidates, now, focus=focus).reviews[: size + _EXTRA_LOOKUPS]:
         if len(picks) >= size:
@@ -369,7 +386,7 @@ async def deliver_review_day(
         if bank is not None and bank.own_questions:
             picks.append((pick, bank))
     asked = await stores.practice.asked(learner.id, now - ASKED_WINDOW)
-    block = await _with_probes(stores, learner, record, assemble_review_quiz(picks, size, asked=asked, rng=rng))
+    block = await _with_probes(stores, learner, directive, assemble_review_quiz(picks, size, asked=asked, rng=rng))
     chat_id = learner.telegram_chat_id
     if not block.questions:
         if intro:

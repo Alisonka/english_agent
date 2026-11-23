@@ -149,3 +149,11 @@ def test_a_review_quiz_takes_its_size_from_the_picks_in_turn() -> None:
 
     assert [q.item_key for q in block.questions] == ["a:core", "b:core", "a:core"]
     assert assemble_review_quiz([], 3).questions == []
+
+
+def test_the_plans_quiz_size_fills_or_cuts_the_quiz() -> None:
+    today, review = _bank(1, "t:a", "x"), _bank(2, "t:b", "y")
+    picks = [_pick(review, "due", same_topic=False)]
+
+    assert len(assemble_quiz(today, picks, rng=random.Random(1), size=2).questions) == 2
+    assert len(assemble_quiz(today, picks, rng=random.Random(1), size=8).questions) == 8

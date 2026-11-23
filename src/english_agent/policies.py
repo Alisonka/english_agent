@@ -156,7 +156,7 @@ def dry_run(plan: DayPlan, context: PolicyContext) -> DryRun:
     if plan.step is not None:
         minutes += STEP_MINUTES
         messages += 1 + (1 if plan.step.leaving_topic_id else 0)
-    if plan.day_type != "light_day":
+    if plan.step is not None:  # the translation task belongs to a day with a step
         minutes += TRANSLATION_MINUTES
         messages += 1
     return DryRun(questions, _mean(context.question_chances), minutes, messages)
