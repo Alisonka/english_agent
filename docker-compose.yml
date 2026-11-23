@@ -122,6 +122,12 @@ services:
       REDIS_URL: redis://redis:6379/0
       LOG_FORMAT: json
     depends_on: *after-migrate
+    healthcheck:
+      test: ["CMD", "python", "-m", "english_agent.watchdog", "300"] # a tick finished in the last 5 minutes
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
     stop_grace_period: 10s
 
   jaeger:

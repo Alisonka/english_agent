@@ -284,6 +284,9 @@ Everything runs on the server (`ssh vpn`) as one docker compose stack, see
   ahead of time;
 - `jaeger` — traces from the bot and the workers.
 
+Each finished tick is recorded in Redis. The bot alerts `ADMIN_CHAT_ID` when none finished for five
+minutes, so a dead scheduler or worker does not stop lessons silently.
+
 ```bash
 cd ~/english_agent && git pull
 docker compose up -d --build --remove-orphans   # migrate applies new migrations, then the rest restarts
