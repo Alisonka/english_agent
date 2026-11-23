@@ -109,9 +109,6 @@ async def run_mentor_session(
         return "already_planned"
     with get_tracer().start_as_current_span("mentor.session") as span:
         span.set_attribute("mentor.trigger", trigger)
-        await repos.memory.check_due_expectations(now.date(), now)
-        await repos.memory.close_stale(now)
-
         yesterday = await runtime.stores.plans.get(learner.id, day - timedelta(days=1))
         since = yesterday.committed_at if yesterday is not None and yesterday.committed_at else now - QUIET_SINCE
         fresh = await repos.evidence.since(learner.id, since)
@@ -227,7 +224,10 @@ class _Session:
     async def _traced(self, call: ToolCall, step: int, span: Span) -> Any:
         entry: dict[str, Any] = {"step": step, "tool": call.name, "arguments": call.arguments}
         try:
-            result = await self._handle(call)
+            try:
+                result = await self._handle(call)
+            except (ValueError, TypeError, KeyError) as error:  # malformed arguments: the model can fix them
+                raise ToolError(f"bad arguments for {call.name}: {error}") from error
         except ToolError as error:
             entry.update(ok=False, result=str(error)[:MAX_RESULT_CHARS])
             self.trajectory.append(entry)

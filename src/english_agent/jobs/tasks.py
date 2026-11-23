@@ -246,3 +246,16 @@ async def generate_content(topic_id: str, cefr: Cefr, deps: WorkerDeps = TaskiqD
         async with asyncio.timeout(deps.runtime.settings.content_generation_stale_minutes * 60):
             record = await ensure_content(deps.runtime, topic, cefr, curriculum.version)
         return None if record is None else record.status
+
+
+@broker.task(task_name="mentor_maintenance", schedule=[{"cron": "41 * * * *"}])
+async def mentor_maintenance(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> int:
+    """Across all learners: score the expectations that came due and close stale hypotheses."""
+    if deps.mentor is None or deps.runtime.settings.mentor_mode == "off":
+        return 0
+    now = datetime.now(UTC)
+    checked = await deps.mentor.memory.check_due_expectations(now.date(), now)
+    closed = await deps.mentor.memory.close_stale(now)
+    if checked or closed:
+        log.info("mentor memory: %d expectation(s) scored, %d hypothesis(es) closed", checked, closed)
+    return checked + closed
