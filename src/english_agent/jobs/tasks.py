@@ -16,7 +16,6 @@ from datetime import UTC, date, datetime, timedelta
 from taskiq import TaskiqDepends
 
 from english_agent.arbiter import arbitrate
-from english_agent.content import content_key
 from english_agent.examiner import continue_exam
 from english_agent.grading import give_up_grading, grade_answer, refresh_profile_safely
 from english_agent.interlocutor import make_tutor
@@ -39,7 +38,7 @@ from english_agent.logs import bind
 from english_agent.mentor import run_mentor_session
 from english_agent.models.cefr import Cefr
 from english_agent.models.curriculum import load_curriculum
-from english_agent.pipeline import ensure_content, next_topic, run_lesson_for_learner, write_ordered_content
+from english_agent.pipeline import ensure_content, fallback_for_day, run_lesson_for_learner, write_ordered_content
 from english_agent.practice import deliver_practice_to
 
 log = logging.getLogger(__name__)
@@ -205,18 +204,14 @@ async def refresh_profile(learner_id: int, deps: WorkerDeps = TaskiqDepends(work
 async def prewarm_content(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> int:
     """Write ahead the next lesson of every active learner, so their send time never waits for the model."""
     runtime = deps.runtime
-    settings, stores = runtime.settings, runtime.stores
+    now = datetime.now(UTC)
     wanted: set[tuple[str, Cefr]] = set()
-    recipe = content_key(settings)
-    for learner in await stores.learners.list_active():
-        curriculum = load_curriculum(learner.cefr)
-        done = await stores.lessons.sent_topic_ids(learner.id, learner.cefr)
-        skipped = await stores.contents.unavailable_topics(
-            learner.cefr, curriculum.version, recipe, max_attempts=settings.job_max_attempts
-        )
-        topic = next_topic(curriculum, done | skipped)
-        if topic is not None:
-            wanted.add((topic.id, learner.cefr))
+    for learner in await runtime.stores.learners.list_active():
+        # The same decision the morning makes; a topic in progress already has its content.
+        plan = await fallback_for_day(runtime, learner, now.date(), now)
+        step = plan.step if plan is not None else None
+        if step is not None and step.content_id is None:
+            wanted.add((step.topic_id, learner.cefr))
     queued = 0
     for topic_id, cefr in sorted(wanted):
         queued += await enqueue(
