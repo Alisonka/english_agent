@@ -1,6 +1,6 @@
 """The Arbiter: a stronger, independent second opinion on a disputed translation grade.
 
-The learner taps "Не согласна с оценкой". The Arbiter (ARBITER_MODEL, high effort) grades the answer
+The learner taps "Оспорить оценку". The Arbiter (ARBITER_MODEL, high effort) grades the answer
 again without seeing the first verdict or the Diagnostician's notes; code compares the two. A
 sentence the first check corrected and the Arbiter accepts is overturned, and the data is
 compensated: the error and the evidence are cancelled, the Elo move is taken back, and the card is
