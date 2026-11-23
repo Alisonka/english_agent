@@ -60,6 +60,17 @@ class LLMRejected(LLMError):
     """The request itself was refused (400/401/403/404): retrying the same request will not help."""
 
 
+class LLMStopped(LLMRejected):
+    """The model ended its turn without a usable answer (cut off at max_tokens, or a refusal).
+
+    The call was billed, so `turn` carries its usage for the budget; its content must not be acted on.
+    """
+
+    def __init__(self, message: str, turn: AssistantTurn) -> None:
+        super().__init__(message)
+        self.turn = turn
+
+
 class ChatLLM(Protocol):
     async def chat(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], tool_choice: Any = "auto"

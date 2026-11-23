@@ -20,7 +20,7 @@ from typing import Any
 
 from opentelemetry.trace import Span, Status, StatusCode
 
-from english_agent.llm.base import AssistantTurn, ChatLLM, LLMError, ToolCall
+from english_agent.llm.base import AssistantTurn, ChatLLM, LLMError, LLMStopped, ToolCall
 from english_agent.tracing import get_tracer
 
 
@@ -97,7 +97,11 @@ class MeteredLLM:
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], tool_choice: Any = "auto"
     ) -> AssistantTurn:
         self._budget.check()
-        turn = await self._inner.chat(messages, tools, tool_choice=tool_choice)
+        try:
+            turn = await self._inner.chat(messages, tools, tool_choice=tool_choice)
+        except LLMStopped as stopped:  # billed, though unusable
+            self._budget.charge(stopped.turn)
+            raise
         self._budget.charge(turn)
         return turn
 

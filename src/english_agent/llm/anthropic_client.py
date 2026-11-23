@@ -35,12 +35,13 @@ import anthropic
 from anthropic import AsyncAnthropic
 
 from english_agent.config import Settings
-from english_agent.llm.base import AssistantTurn, LLMRejected, LLMUnavailable, ToolCall, Usage
+from english_agent.llm.base import AssistantTurn, LLMRejected, LLMStopped, LLMUnavailable, ToolCall, Usage
 from english_agent.llm.pricing import estimate_cost_usd
 from english_agent.metrics import LLM_COST, LLM_ERRORS, LLM_TOKENS
 from english_agent.tracing import get_tracer, record_model_output
 
 _CONNECT_TIMEOUT_SECONDS = 10.0
+_UNUSABLE_STOP_REASONS = frozenset({"max_tokens", "refusal"})  # a cut-off tool call must never be executed
 _GATES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 
 
@@ -223,6 +224,10 @@ class AnthropicLLM:
             blocks = [json.loads(block.model_dump_json(exclude_none=True)) for block in response.content]
             turn = replace(parse_response_blocks(blocks), usage=reported)
             span.set_attribute("gen_ai.response.tool_calls", len(turn.tool_calls))
+            if response.stop_reason in _UNUSABLE_STOP_REASONS:
+                LLM_ERRORS.labels(f"stop_{response.stop_reason}").inc()
+                span.set_attribute("error.type", f"stop_{response.stop_reason}")
+                raise LLMStopped(f"{self.model} stopped with {response.stop_reason}", turn)
             record_model_output(
                 span,
                 turn.content,

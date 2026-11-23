@@ -1,5 +1,14 @@
 from english_agent.llm.anthropic_client import AnthropicLLM, llm_gate, make_client
-from english_agent.llm.base import AssistantTurn, ChatLLM, LLMError, LLMRejected, LLMUnavailable, ToolCall, Usage
+from english_agent.llm.base import (
+    AssistantTurn,
+    ChatLLM,
+    LLMError,
+    LLMRejected,
+    LLMStopped,
+    LLMUnavailable,
+    ToolCall,
+    Usage,
+)
 from english_agent.llm.forced_tool import LLMWriteError, submit_model, tool_schema
 
 __all__ = [
@@ -8,6 +17,7 @@ __all__ = [
     "ChatLLM",
     "LLMError",
     "LLMRejected",
+    "LLMStopped",
     "LLMUnavailable",
     "LLMWriteError",
     "ToolCall",
