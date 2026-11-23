@@ -418,7 +418,12 @@ async def _day_plan(
     """
     record = await runtime.stores.plans.get(learner.id, today)
     if record is not None and record.plan is not None:
-        if record.plan.source != "agent" or record.plan.day_type not in ("new_topic", "continue_topic"):
+        if record.plan.source != "agent":
+            return record.plan
+        if record.plan.step is not None and not await _sendable(runtime.stores, record.plan.step, progress):
+            log.warning("the plan for %s names a step that cannot be sent: the policy plans it", today.isoformat())
+            return await build_fallback_plan(runtime, learner, level, curriculum, progress, accuracy, today, now)
+        if record.plan.day_type not in ("new_topic", "continue_topic"):
             return record.plan
         fresh = await build_fallback_plan(runtime, learner, level, curriculum, progress, accuracy, today, now)
         return fresh if fresh is not None and fresh.day_type == "reteach" else record.plan
@@ -426,6 +431,20 @@ async def _day_plan(
     if plan is None:
         return None
     return (await runtime.stores.plans.commit(plan, now=now)).plan
+
+
+async def _sendable(stores: Stores, choice: StepChoice, progress: dict[str, TopicProgress]) -> bool:
+    """Whether a planned step still exists and was not sent since the plan was made."""
+    here = progress.get(choice.topic_id)
+    taught = {row.step_index for row in here.sent if row.variant == "main"} if here is not None else set()
+    if choice.variant == "main" and choice.step_index in taught:
+        return False
+    if choice.content_id is None:
+        return True
+    content = await stores.contents.get(choice.content_id)
+    if content is None or content.status != "ready" or content.topic is None:
+        return False
+    return content.topic.steps[0].topic_id == choice.topic_id and choice.step_index <= len(content.topic.steps)
 
 
 async def fallback_for_day(runtime: Runtime, learner: LearnerRecord, day: date, now: datetime) -> DayPlan | None:
@@ -474,7 +493,7 @@ async def _executable_step(
     if choice is None or any(topic.id == choice.topic_id for topic in curriculum.topics):
         return choice, None
     order = await runtime.stores.orders.by_topic(choice.topic_id, level)
-    if order is not None and order.status == "ready":
+    if order is not None and order.status == "ready" and choice.step_index <= order.brief.steps:
         return choice, order.brief
     log.info("ordered content %s is not ready: the plan's fallback branch runs", choice.topic_id)
     return (plan.fallback.step if plan.fallback is not None else None), None

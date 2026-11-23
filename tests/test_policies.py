@@ -8,7 +8,7 @@ import pytest
 from english_agent.day_plan import fallback_plan
 from english_agent.models.curriculum import load_curriculum
 from english_agent.models.plan import DayPlan, FallbackBranch, PracticeDirective, StepChoice
-from english_agent.policies import MAX_DAY_MINUTES, PolicyContext, check_plan, dry_run
+from english_agent.policies import MAX_DAY_MINUTES, PolicyContext, TaughtTopic, check_plan, dry_run, return_day
 from english_agent.topic_graph import default_graph
 
 TODAY = date(2026, 11, 20)
@@ -93,6 +93,27 @@ def test_content_that_is_not_ready_needs_a_fallback_that_needs_none() -> None:
 def test_revisiting_a_topic_needs_it_studied() -> None:
     assert rules(check_plan(plan("reteach", "have_got"), context())) == ["not_studied"]
     assert check_plan(plan("reteach", "there_is_are"), context()) == []
+
+
+def test_a_step_must_exist_and_fit_the_day_type() -> None:
+    taught = {"there_is_are": TaughtTopic(step_count=3, main_steps=frozenset({1}))}
+    known = context(taught=taught, known_topics=frozenset({"be_present", "there_is_are"}))
+
+    def step(day_type: str, index: int) -> DayPlan:
+        return plan(day_type, "there_is_are", step=StepChoice(topic_id="there_is_are", step_index=index))
+
+    assert check_plan(step("continue_topic", 2), known) == []
+    assert check_plan(step("reteach", 1), known) == []
+    assert rules(check_plan(step("continue_topic", 1), known)) == ["step"]  # already sent
+    assert rules(check_plan(step("continue_topic", 4), known)) == ["step"]  # no such step
+    assert rules(check_plan(step("reteach", 2), known)) == ["step"]  # not taught yet
+    assert rules(check_plan(step("new_topic", 1), known)) == ["step"]  # already started
+
+
+def test_the_return_day_is_the_latest_lesson_after_a_pause() -> None:
+    assert return_day([]) is None
+    assert return_day([TODAY - timedelta(days=2), TODAY - timedelta(days=1), TODAY]) is None
+    assert return_day([TODAY - timedelta(days=9), TODAY - timedelta(days=1), TODAY]) == TODAY - timedelta(days=1)
 
 
 @pytest.mark.parametrize("known_count", [0, 1, 9, 30])
