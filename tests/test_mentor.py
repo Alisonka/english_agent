@@ -174,6 +174,27 @@ async def test_in_shadow_mode_the_fallback_runs_and_the_mentors_plan_is_kept(
     assert record.trajectory is not None and record.trajectory[-1]["shadow_plan"]["day_type"] == "review_day"
 
 
+async def test_a_shadow_session_writes_nothing_but_its_trace(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, learner = await setup(sessions, lesson, mentor_mode="shadow")
+    [cited] = await evidence_ids(repos, learner)
+    brief = {"kind": "remedial", "topic_ids": ["there_is_are"], "error_type": "form", "focus_ru": "Is или are."}
+    note = {"decision": "Повторение.", "reason": "Ошибка.", "evidence_ids": [cited]}
+    opened = {"action": "open", "statement_ru": "Путает is и are.", "evidence_ids": [cited]}
+    llm = ScriptedLLM(
+        [
+            turn(("order_content", brief)),
+            turn(("journal_note", note)),
+            turn(("hypothesis", opened)),
+            turn(("commit_plan", review_day([cited]))),
+        ]
+    )
+
+    assert await session(runtime, repos, learner, llm) == "shadow"
+    assert await runtime.stores.orders.by_topic("remedial_there_is_are_form", "A2") is None
+    assert await repos.memory.entries(learner.id) == []
+    assert await repos.memory.open_hypotheses(learner.id) == []
+
+
 async def test_a_day_is_planned_once_and_off_means_off(sessions: SessionFactory, lesson: Lesson) -> None:
     runtime, repos, learner = await setup(sessions, lesson)
     [cited] = await evidence_ids(repos, learner)
