@@ -57,7 +57,7 @@ async def setup(
     await practice.record_poll_answer("p0", "42", wrong_option(lesson, 0))
     learner = await LearnerRepo(sessions).get_or_create("42", "A2")
     runtime = Runtime(
-        Settings(_env_file=None, **{"mentor_mode": "live", **settings}),
+        Settings(_env_file=None, **{"mentor_mode": "live", "mentor_triggers": "always", **settings}),
         sql_stores(sessions, SCHEDULER),
         sender=cast(Any, None),  # a session never sends
     )
@@ -134,6 +134,14 @@ async def test_without_new_evidence_no_model_is_called(sessions: SessionFactory,
     assert await session(runtime, repos, quiet, ScriptedLLM([])) == "no_new_evidence"
     record = await runtime.stores.plans.get(quiet.id, DAY)
     assert record is not None and record.state == "running" and record.plan is None  # the morning plans it
+
+
+async def test_an_ordinary_day_calls_no_model(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, learner = await setup(sessions, lesson, mentor_triggers="events")  # one wrong answer: no trigger
+
+    assert await session(runtime, repos, learner, ScriptedLLM([])) == "no_trigger"
+    record = await runtime.stores.plans.get(learner.id, DAY)
+    assert record is not None and record.state == "running" and record.plan is None
 
 
 async def test_no_session_before_the_days_lesson_went_out(sessions: SessionFactory, lesson: Lesson) -> None:

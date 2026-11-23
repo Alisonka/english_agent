@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     mentor_mode: Literal["off", "shadow", "live"] = "off"
     mentor_model: str = "claude-opus-5-5"
     mentor_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    # events: a session only for a repeated failure, a suspected gap, a return or an open hypothesis.
+    mentor_triggers: Literal["events", "always"] = "events"
     mentor_evening_time: time = time(21, 0)  # local time; a session starts within the next 10 minutes
     mentor_max_steps: int = Field(default=12, ge=3, le=30)
     mentor_max_subagents: int = Field(default=3, ge=0, le=10)

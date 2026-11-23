@@ -180,6 +180,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `CRITIC_MODEL` | no | `claude-sonnet-5-5` | Model that reviews every written step and cheat sheet; empty turns the Critic off |
 | `CRITIC_EFFORT` | no | `medium` | Claude API `output_config.effort` for the Critic |
 | `CRITIC_MAX_REVISIONS` | no | `1` | Rewrites the Critic may ask for per step before the run fails |
+| `MENTOR_TRIGGERS` | no | `events` | `events`: a Mentor session only for a repeated failure, a suspected gap, a return or an open hypothesis; `always`: every day with new evidence |
 | `CONTENT_RUN_MAX_CALLS` / `CONTENT_RUN_MAX_COST_USD` | no | `60` / `2.0` | Limits of one topic's content run (research, writing, reviews) |
 | `REFLECTOR_MODEL` | no | `claude-sonnet-5-5` | Model that reads a learner's new errors and names what keeps going wrong; empty turns the Reflector off |
 | `REFLECTOR_EFFORT` | no | `medium` | Claude API `output_config.effort` for the Reflector |
