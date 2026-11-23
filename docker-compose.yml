@@ -108,9 +108,34 @@ services:
       LOG_FORMAT: json
       METRICS_PORT: "9100"
       DB_POOL_SIZE: "10" # up to 16 jobs at once
+      JOB_QUEUE: batch
     depends_on: *after-migrate
     healthcheck: *heartbeat
     stop_grace_period: 5m # let a lesson being written or sent finish
+
+  # Gradings, disputes, tutor answers, exams, practice and the scheduler's tick: never behind a content run.
+  worker-interactive:
+    <<: *app
+    command:
+      - taskiq
+      - worker
+      - english_agent.jobs.broker:broker
+      - english_agent.jobs.tasks
+      - --workers=1
+      - --max-async-tasks=16
+      - --wait-tasks-timeout=120
+      - --shutdown-timeout=130
+    environment:
+      DATABASE_URL: postgresql+psycopg://english_agent:${POSTGRES_PASSWORD}@postgres:5432/english_agent
+      REDIS_URL: redis://redis:6379/0
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      LOG_FORMAT: json
+      METRICS_PORT: "9100"
+      DB_POOL_SIZE: "10"
+      JOB_QUEUE: interactive
+    depends_on: *after-migrate
+    healthcheck: *heartbeat
+    stop_grace_period: 3m
 
   scheduler:
     <<: *app

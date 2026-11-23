@@ -126,6 +126,8 @@ class Settings(BaseSettings):
 
     # Background jobs: how often a failing job is retried, and when a claimed piece of work
     # (a lesson being sent, a lesson being written) is considered abandoned by a dead worker.
+    # Which job stream this worker reads: "interactive" (a learner is waiting) or "batch" (long model work).
+    job_queue: Literal["batch", "interactive"] = "batch"
     job_max_attempts: int = Field(default=5, ge=1)
     lesson_claim_stale_minutes: int = Field(default=10, ge=1)
     content_generation_stale_minutes: int = Field(default=20, ge=1)

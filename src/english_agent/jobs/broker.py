@@ -1,8 +1,10 @@
 """The TaskIQ broker and scheduler. Imported by the worker, the scheduler and the bot.
 
-Redis Streams with a consumer group: a message is acknowledged after its job ran, and one a
-dead worker never acknowledged is handed to another after JOB_IDLE_TIMEOUT. Without REDIS_URL
-(tests, a quick local run) the broker is in-memory and runs jobs in the calling process.
+Two Redis Streams, so a content run never delays a grade: each task names its stream in the
+`queue_name` label and a worker reads the one `JOB_QUEUE` selects. Each stream has a consumer
+group: a message is acknowledged after its job ran, and one a dead worker never acknowledged is
+handed to another after JOB_IDLE_TIMEOUT. Without REDIS_URL (tests, a quick local run) the broker
+is in-memory and runs jobs in the calling process.
 """
 
 from __future__ import annotations
@@ -19,7 +21,8 @@ from english_agent.logs import configure_logging
 from english_agent.metrics import serve_metrics
 from english_agent.tracing import configure_tracing
 
-QUEUE = "english_agent"
+BATCH_QUEUE = "english_agent"  # long model work: lessons, content, the Mentor, profile reflections
+INTERACTIVE_QUEUE = "english_agent:interactive"  # a learner is waiting, or the clock is: never behind a content run
 RETRYABLE = (LLMUnavailable, ConnectionError, TimeoutError)
 # A lesson can take ~10 minutes of research and writing; a message is re-delivered only after this.
 JOB_IDLE_TIMEOUT_MS = 30 * 60 * 1000
@@ -31,7 +34,7 @@ def make_broker(settings: Settings) -> AsyncBroker:
         return InMemoryBroker().with_middlewares(JobMiddleware(RETRYABLE))
     broker = RedisStreamBroker(
         url=url,
-        queue_name=QUEUE,
+        queue_name=INTERACTIVE_QUEUE if settings.job_queue == "interactive" else BATCH_QUEUE,
         consumer_group_name="workers",
         idle_timeout=JOB_IDLE_TIMEOUT_MS,
         maxlen=100_000,  # trimmed: acknowledged history is never read again
