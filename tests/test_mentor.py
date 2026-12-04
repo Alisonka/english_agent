@@ -6,12 +6,15 @@ from typing import Any, cast
 import pytest
 
 from english_agent.config import Settings
+from english_agent.diagnostician import readable_errors
 from english_agent.jobs.planner import mentor_due
 from english_agent.llm import AssistantTurn, ToolCall, Usage
 from english_agent.mentor import MentorOutcome, MentorRepos, run_mentor_session
 from english_agent.models.lesson import Lesson
+from english_agent.models.profile import Reflection
 from english_agent.models.storage import LearnerRecord
 from english_agent.pipeline import Runtime
+from english_agent.profile import save_reflection
 from english_agent.storage import (
     EvidenceRepo,
     KnowledgeRepo,
@@ -204,6 +207,21 @@ async def test_malformed_tool_arguments_go_back_to_the_model(sessions: SessionFa
     assert await session(runtime, repos, learner, llm) == "committed"
     refusal = [m for m in llm.transcripts[1] if m["role"] == "tool"][-1]["content"]
     assert "bad arguments for hypothesis" in refusal
+
+
+async def test_a_diagnosis_with_nothing_new_is_reused(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, learner = await setup(sessions, lesson)
+    [cited] = await evidence_ids(repos, learner)
+    inputs = await runtime.stores.profiles.inputs(learner.id, NOW, window_days=14)
+    newest = max(error.id for error in readable_errors(inputs))
+    known = Reflection(notes_ru="Путает is и are.", based_on_errors=1, until_error_id=newest, reflected_at=NOW)
+    await save_reflection(runtime.stores, learner.id, known, NOW)
+    # Two scripted turns: a Diagnostician run would need a third.
+    llm = ScriptedLLM([turn(("diagnose", {"question": "Почему?"})), turn(("commit_plan", review_day([cited])))])
+
+    assert await session(runtime, repos, learner, llm) == "committed"
+    answer = [m for m in llm.transcripts[1] if m["role"] == "tool"][-1]["content"]
+    assert '"reused": true' in answer and "Путает is и are." in answer
 
 
 async def test_a_day_is_planned_once_and_off_means_off(sessions: SessionFactory, lesson: Lesson) -> None:
