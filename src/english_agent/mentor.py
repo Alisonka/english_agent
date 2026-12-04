@@ -1,7 +1,7 @@
 """The Mentor: an orchestrator agent that decides what one learner does tomorrow, and why.
 
-A session runs in the evening (and on events) when the learner has new evidence; without any, code
-plans the day and no model is called. The loop is reason -> tool -> result: the model starts from a
+A session runs in the evening when the learner's new evidence calls for judgement (`mentor_triggers`);
+on an ordinary day code plans it and no model is called. The loop is reason -> tool -> result: the model starts from a
 short brief and fetches everything else through tools (independent reads run in parallel). It may
 delegate to the Diagnostician, write its journal and hypotheses, try a draft plan against the policy
 layer (`dry_run_plan`) and finally `commit_plan`. A plan the policy layer refuses comes back as a tool
@@ -38,13 +38,14 @@ from english_agent.examiner import exam_pool
 from english_agent.llm import ChatLLM, LLMError, LLMWriteError, ToolCall, tool_schema
 from english_agent.llm.agent_loop import Budget, Finish, MeteredLLM, ToolError, run_subagent, run_tool_loop
 from english_agent.mentor_memory import write_dossier
+from english_agent.mentor_triggers import session_reasons
 from english_agent.metrics import MENTOR_COST, MENTOR_SESSIONS, MENTOR_STEPS, POLICY_REFUSALS
 from english_agent.models.content_order import ContentBrief
 from english_agent.models.curriculum import all_topics, load_curriculum
 from english_agent.models.exercise import ExerciseOrder
 from english_agent.models.mentor import Expectation, HypothesisStatus
 from english_agent.models.plan import DayPlan, StepChoice
-from english_agent.models.storage import LearnerRecord
+from english_agent.models.storage import EvidenceRecord, LearnerRecord
 from english_agent.pipeline import Runtime
 from english_agent.policies import PolicyContext, TaughtTopic, check_plan, dry_run, return_day
 from english_agent.profile import current_reflection, save_reflection
@@ -71,7 +72,7 @@ MAX_FRESH = 40  # evidence rows per fresh_evidence call
 MAX_RESULT_CHARS = 600  # per tool result in the stored trajectory
 
 MentorOutcome = Literal[
-    "off", "today_not_sent", "already_planned", "no_new_evidence", "committed", "shadow", "fallback"
+    "off", "today_not_sent", "already_planned", "no_new_evidence", "no_trigger", "committed", "shadow", "fallback"
 ]
 
 
@@ -115,6 +116,12 @@ async def run_mentor_session(
         fresh = await repos.evidence.since(learner.id, since)
         if not fresh:
             return await _finish(repos, learner.id, day, None, "no_new_evidence")
+        if settings.mentor_triggers == "events":
+            reasons = await _reasons(runtime, repos, learner, fresh, day, now)
+            if not reasons:
+                return await _finish(repos, learner.id, day, None, "no_trigger")
+            trigger = f"{trigger} ({', '.join(reasons)})"
+            span.set_attribute("mentor.reasons", reasons)
 
         budget = Budget(
             settings.mentor_max_calls,
@@ -146,6 +153,30 @@ async def run_mentor_session(
         await runtime.stores.plans.commit(plan, trajectory=session.trajectory, now=now)
         MENTOR_SESSIONS.labels("committed").inc()
         return "committed"
+
+
+async def _reasons(
+    runtime: Runtime,
+    repos: MentorRepos,
+    learner: LearnerRecord,
+    fresh: list[EvidenceRecord],
+    day: date,
+    now: datetime,
+) -> list[str]:
+    """Why this day needs a session; empty when it is an ordinary day for the rules."""
+    graph = default_graph()
+    sent = await runtime.stores.lessons.sent_steps(learner.id, learner.cefr)
+    known = frontier_known(
+        graph, learner.cefr, topic_progress(sent), await repos.knowledge.known_topics(learner.id, now)
+    )
+    return session_reasons(
+        fresh,
+        known=known,
+        graph=graph,
+        lesson_dates=[step.lesson_date for step in sent],
+        open_hypotheses=len(await repos.memory.open_hypotheses(learner.id)),
+        day=day,
+    )
 
 
 async def _finish(
