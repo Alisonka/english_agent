@@ -1,9 +1,9 @@
 """Grading one translation answer: the model's grade, stored, then shown in place of "⏳ Проверяю…".
 
-`grade_answer` takes only the answer id and reads everything else from the database, so it can
-run in the bot process or as a queued job, and running it twice is harmless: an answer that is no
-longer pending is left alone. Whatever goes wrong, the learner hears back: a failed grading marks
-the answer failed (they can send it again) and says so.
+`grade_answer` takes only the answer id and reads everything else from the database, so the job
+that runs it can run twice without harm: an answer that is no longer pending is left alone.
+Whatever goes wrong, the learner hears back: a failed grading marks the answer failed (they can
+send it again) and says so.
 """
 
 from __future__ import annotations
@@ -67,7 +67,6 @@ async def grade_answer(
     answer_id: int,
     *,
     retry_transient: bool = False,
-    reflect: Reflector | None = None,
     refresh: Callable[[int], Awaitable[None]] | None = None,
 ) -> bool:
     """Grade a pending answer, store the result and show it; False when there was nothing to grade.
@@ -75,7 +74,8 @@ async def grade_answer(
     The grader also sees the Reflector's current reading of the learner, for its explanations.
     With `retry_transient` (a queued job), a rate-limited or unreachable Claude API leaves the
     answer pending and re-raises, so the job is retried, until MAX_GRADING_ATTEMPTS are used.
-    `refresh` hands the profile refresh to someone else (the queue); without it, it runs here.
+    `refresh` hands the profile refresh to the queue, where the Reflector may run; without it the
+    profile is only recomputed here.
     """
     now = datetime.now(UTC)
     task = await stores.practice.begin_grading(answer_id, now)
@@ -103,7 +103,7 @@ async def grade_answer(
     graded = await stores.practice.finish_translation_answer(answer_id, result)
     await _show(sender, chat_id, message_id, render_grade(result), reply_markup=dispute_keyboard(answer_id))
     if refresh is None:
-        await refresh_profile_safely(stores, graded.learner_id, reflect)
+        await refresh_profile_safely(stores, graded.learner_id)
     else:
         try:
             await refresh(graded.learner_id)

@@ -16,6 +16,7 @@ from english_agent import pipeline
 from english_agent.config import Settings
 from english_agent.content import content_key
 from english_agent.examiner import continue_exam
+from english_agent.jobs.planner import plan_tick
 from english_agent.models.content_order import ContentBrief
 from english_agent.models.curriculum import load_curriculum
 from english_agent.models.lesson import Lesson
@@ -105,11 +106,20 @@ Tick = Callable[..., Awaitable[int]]
 
 @pytest.fixture
 def run_tick(telegram: FakeTelegram) -> Tick:
-    """`run_lesson_tick` with the fake Bot API: run_tick(stores, now, settings=tick_settings())."""
+    """One scheduler tick with the fake Bot API: run_tick(stores, now, settings=tick_settings()).
+
+    Every learner the tick finds due gets what their `deliver_lesson` job runs; returns how many
+    runs ended without error.
+    """
 
     async def run(stores: Stores, now: datetime, settings: Settings | None = None) -> int:
         runtime = pipeline.Runtime(settings or tick_settings(), stores, fake_sender(telegram))
-        return await pipeline.run_lesson_tick(runtime, now)
+        done = 0
+        for learner_id, day in (await plan_tick(runtime, now)).lessons:
+            learner = await stores.learners.get_by_id(learner_id)
+            assert learner is not None
+            done += await pipeline.run_lesson_for_learner(runtime, learner, day, now=now) == pipeline.OK
+        return done
 
     return run
 
@@ -290,17 +300,6 @@ def test_topic_for_day_follows_curriculum_order() -> None:
     assert [topic.id if topic else None for topic in picked] == [ordered[0], ordered[1], ordered[-1], None]
     with pytest.raises(ValueError):
         pipeline.topic_for_day(curriculum, -1)
-
-
-def test_next_topic_is_the_first_one_not_sent_yet() -> None:
-    curriculum = load_curriculum()
-    ordered = curriculum.topic_ids()
-
-    first = pipeline.next_topic(curriculum, set())
-    assert first is not None and first.id == ordered[0]
-    picked = pipeline.next_topic(curriculum, {ordered[0], ordered[2]})
-    assert picked is not None and picked.id == ordered[1]  # a gap (a failed day) is filled first
-    assert pipeline.next_topic(curriculum, set(ordered)) is None
 
 
 @pytest.fixture
@@ -563,28 +562,6 @@ async def test_failed_day_keeps_its_topic_for_the_next_day(
     assert lessons.rows[(learner.id, tomorrow)].status == "sent"
     assert asked[0] == asked[1]  # the same topic
     assert len(sent) == 2  # the failure notice, then the lesson
-
-
-async def test_one_learners_failure_does_not_stop_the_others(
-    run_tick: Tick, lesson: Lesson, monkeypatch: pytest.MonkeyPatch, fake_telegram: None, sent: Sent
-) -> None:
-    stores, learners, _ = fake_stores()
-    started(learners, "42", cefr="B1")
-    started(learners, "43")
-
-    monkeypatch.setattr(pipeline, "run_topic_session", echo_topic())
-    monkeypatch.setattr(pipeline, "load_curriculum", unreadable_for_b1(pipeline.load_curriculum))
-    await run_tick(stores, msk(9, 0))
-    assert [message["chat_id"] for message in sent] == ["43"]
-
-
-def unreadable_for_b1(load: Any) -> Any:
-    def load_curriculum(cefr: str = "A2") -> Any:
-        if cefr == "B1":
-            raise ValueError("broken curriculum file")
-        return load(cefr)
-
-    return load_curriculum
 
 
 async def test_finished_course_is_announced_once(run_tick: Tick, fake_telegram: None, sent: Sent) -> None:

@@ -34,14 +34,13 @@ from english_agent.storage import (
     LessonAlreadySentError,
     LessonContentRepo,
     LessonRepo,
-    MaintenanceRepo,
     PlanRepo,
     PracticeRepo,
     ProfileRepo,
     SessionFactory,
     session_scope,
 )
-from english_agent.storage.orm import ErrorRow, EvidenceRow, LessonRow, QuizPollRow, ReviewLogRow
+from english_agent.storage.orm import ErrorRow, EvidenceRow, LessonRow, ReviewLogRow
 from english_agent.versions import SCHEMA_VERSIONS
 
 DAY = date(2026, 11, 3)
@@ -329,23 +328,6 @@ async def test_profile_inputs_and_versions(sessions: SessionFactory, lesson: Les
     assert await profiles.latest(learner.id) == second
     assert second.schema_version == SCHEMA_VERSIONS["learner_profile"]
     assert second.profile.weak_points[0].item_id == item_id and second.profile.stats.quiz_accuracy == 0.5
-
-
-async def test_maintenance_links_old_polls_and_replays_answers(sessions: SessionFactory, lesson: Lesson) -> None:
-    practice, _, item_id = await _quiz_setup(sessions, lesson, with_item=False)  # polls from before items existed
-    await practice.record_poll_answer("p0", "42", [lesson.quiz[0].correct_option])
-    await practice.record_poll_answer("p1", "42", wrong_option(lesson, 1))
-    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
-    maintenance = MaintenanceRepo(sessions, SCHEDULER)
-
-    assert await maintenance.link_polls_to_items() == 3
-    assert await maintenance.replay_reviews() == 2
-    assert await maintenance.replay_reviews() == 0  # rerun: nothing left to do
-
-    card = await CardRepo(sessions, SCHEDULER).get(learner.id, item_id)
-    assert card is not None and card.reviews == 2
-    async with session_scope(sessions) as session:
-        assert {poll.item_id for poll in (await session.scalars(select(QuizPollRow)))} == {item_id}
 
 
 async def test_translation_answer_lifecycle(sessions: SessionFactory, lesson: Lesson) -> None:

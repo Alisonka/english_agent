@@ -199,7 +199,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `LLM_MAX_RETRIES` | no | `4` | Retries of a Claude API request on 429, 5xx and overloaded, with backoff |
 | `LLM_MAX_CONCURRENCY` | no | `3` | Claude API requests one process keeps in flight |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | no | `5` / `5` | PostgreSQL connections per process, kept open / extra under load |
-| `REDIS_URL` | for the worker | – | Redis for the job queue, de-duplication and rate limits, e.g. `redis://localhost:6379/0` |
+| `REDIS_URL` | for the bot and the workers | – | Redis for the job queue, de-duplication and rate limits, e.g. `redis://localhost:6379/0` |
 | `TELEGRAM_GLOBAL_RATE_PER_SECOND` | no | `25` | Outgoing Telegram messages per second, all chats together |
 | `TELEGRAM_CHAT_RATE_PER_SECOND` | no | `1` | Outgoing Telegram messages per second to one chat |
 | `TELEGRAM_API_BASE` | no | `https://api.telegram.org` | Bot API server (a fake one in load tests) |
@@ -454,21 +454,6 @@ uv run alembic upgrade head                              # apply (DATABASE_URL f
 uv run alembic revision --autogenerate -m "add a table"  # then review the generated file
 ```
 
-The level chosen in the bot used to live in `.state/learner.json`; import it once with
-
-```bash
-uv run python -m english_agent.storage import-learner-json            # local file
-docker compose run --rm --no-deps -T worker python -m english_agent.storage import-learner-json - < .state/learner.json
-```
-
-Lessons and answers stored before the learner model existed are brought in with
-two idempotent commands (run in this order; safe to rerun):
-
-```bash
-docker compose run --rm --no-deps worker python -m english_agent.storage backfill-items    # core items for sent lessons
-docker compose run --rm --no-deps worker python -m english_agent.storage backfill-reviews  # link old polls, rate old answers
-```
-
 ### Backups
 
 [scripts/pg_backup.sh](scripts/pg_backup.sh) writes a `pg_dump -Fc` into
@@ -522,7 +507,7 @@ src/english_agent/
   content.py       # shared lesson content: recipe key, claim owner
   grader.py        # learner's translation -> validated TranslationGrade
   grading.py       # grade a stored answer, save it, show it (bot or job)
-  items.py         # sent lesson -> core item in the `items` table (+ backfill)
+  items.py         # a taught step -> its item in the `items` table
   logs.py          # logging setup: text or JSON, bound context fields, trace ids
   profile.py       # learner profile: computed from answers, errors and cards; versioned
   srs.py           # spaced repetition (FSRS-6 via py-fsrs): ratings, scheduling
