@@ -119,7 +119,7 @@ tests:
       - eval_time: 20m
         alertname: DeliveryBacklog
 
-  - name: one learner day lost is reported at once
+  - name: one learner day without its step is reported at once
     interval: 1m
     input_series:
       - series: 'english_agent_lessons_failed_total{final="true", service="worker-delivery"}'
@@ -133,7 +133,7 @@ tests:
           - exp_labels:
               severity: warning
             exp_annotations:
-              summary: "1 learner day(s) lost in the last hour: a topic could not be written"
+              summary: "1 learner day(s) without the planned step in the last hour: a topic could not be written"
 
   - name: a day of spend above the threshold is reported
     interval: 1h
