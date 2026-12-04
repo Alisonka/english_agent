@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     # Claude API model ids. Haiku 5.5 supports forced tool_choice (needed by the writer).
     research_model: str = "claude-haiku-5-5"
     writer_model: str = "claude-haiku-5-5"
-    llm_max_tokens: int = 8192
+    llm_max_tokens: int = 16000  # includes thinking
 
     # The Critic checks every written step and cheat sheet before a learner sees it: another model
     # than the writer, so it does not approve its own mistakes. Empty CRITIC_MODEL turns it off.

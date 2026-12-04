@@ -29,7 +29,7 @@ from anthropic import AsyncAnthropic
 
 from english_agent.config import Settings
 from english_agent.critic import STEP_FIELDS, SUMMARY_FIELDS, review_step, review_summary, revision_feedback
-from english_agent.llm import AnthropicLLM, AssistantTurn, ChatLLM, LLMWriteError, make_client
+from english_agent.llm import AnthropicLLM, AssistantTurn, ChatLLM, LLMStopped, LLMWriteError, make_client
 from english_agent.llm.agent_loop import Budget
 from english_agent.metrics import CONTENT_RUNS, REVIEW_ISSUES, REVIEWS
 from english_agent.models.cefr import Cefr
@@ -82,7 +82,11 @@ class _MeteredLLM:
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], tool_choice: Any = "auto"
     ) -> AssistantTurn:
         self._meter.check()
-        turn = await self._inner.chat(messages, tools, tool_choice=tool_choice)
+        try:
+            turn = await self._inner.chat(messages, tools, tool_choice=tool_choice)
+        except LLMStopped as stopped:  # billed, though unusable
+            self._meter.record(self._stage, stopped.turn)
+            raise
         self._meter.record(self._stage, turn)
         return turn
 

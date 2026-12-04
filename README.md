@@ -183,7 +183,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `CONTENT_RUN_MAX_CALLS` / `CONTENT_RUN_MAX_COST_USD` | no | `60` / `2.0` | Limits of one topic's content run (research, writing, reviews) |
 | `REFLECTOR_MODEL` | no | `claude-sonnet-5-5` | Model that reads a learner's new errors and names what keeps going wrong; empty turns the Reflector off |
 | `REFLECTOR_EFFORT` | no | `medium` | Claude API `output_config.effort` for the Reflector |
-| `LLM_MAX_TOKENS` | no | `8192` | Max tokens per LLM call |
+| `LLM_MAX_TOKENS` | no | `16000` | Max tokens per LLM call |
 | `RESEARCH_MAX_STEPS` | no | `12` | Max research agent steps |
 | `RESEARCH_MAX_FETCHES_PER_SITE` | no | `2` | Max page fetches per site |
 | `RESEARCH_PAGE_CHAR_LIMIT` | no | `40000` | Max chars read per page |
