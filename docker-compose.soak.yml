@@ -5,12 +5,15 @@
 #   export POSTGRES_PORT=15432 REDIS_PORT=16379 JAEGER_UI_PORT=26686 JAEGER_GRPC_PORT=24317 JAEGER_OTLP_PORT=24318
 #   docker compose -p english-agent-soak -f docker-compose.yml -f docker-compose.soak.yml up -d --build
 #   docker compose -p english-agent-soak -f docker-compose.yml -f docker-compose.soak.yml \
-#       run --rm soak python scripts/soak.py --learners 500
+#       run --rm soak python scripts/soak.py --learners 2000
 #   docker compose -p english-agent-soak -f docker-compose.yml -f docker-compose.soak.yml down -v
 x-soak-env: &soak-env
   TELEGRAM_API_BASE: http://fake-telegram:8081
   TELEGRAM_BOT_TOKEN: "123456:soak"
   ADMIN_CHAT_ID: ""
+  # The soak seeds its content: a real key from .env must never pay for a prewarm or a Mentor session here.
+  ANTHROPIC_API_KEY: "soak-no-model-calls"
+  MENTOR_MODE: "off"
 
 services:
   postgres:
@@ -46,6 +49,9 @@ services:
         condition: service_started
   scheduler:
     container_name: english-agent-soak-scheduler
+    environment: *soak-env
+  migrate:
+    environment: *soak-env
 
   soak:
     image: english-agent:latest
