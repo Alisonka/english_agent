@@ -305,6 +305,39 @@ async def test_poll_without_an_item_is_recorded_but_not_rated(sessions: SessionF
         assert (await session.scalar(select(ErrorRow))).item_id is None
 
 
+async def test_a_probe_answer_is_evidence_of_its_own_kind(sessions: SessionFactory, lesson: Lesson) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    record = await LessonRepo(sessions).record_sent(learner.id, DAY, lesson, [1], curriculum_version=1)
+    item_id = (await ItemRepo(sessions).get_or_create(core_item_from_lesson(lesson), source_lesson_id=record.id))[0].id
+    practice = PracticeRepo(sessions, SCHEDULER)
+    asked = [(lesson.quiz[0], "today"), (lesson.quiz[1], "probe")]
+    block = PracticeBlock(
+        kind="quiz",
+        questions=[
+            AssembledQuestion(question=question, item_id=item_id, item_key="k", source="today", reason=reason)
+            for question, reason in asked
+        ],
+    )
+    delivery = await practice.claim_delivery(record.id, "quiz", 2, payload=block.model_dump(mode="json"))
+    assert delivery is not None
+    for position, (question, _) in enumerate(asked):
+        await practice.add_poll(
+            delivery.id,
+            position=position,
+            telegram_poll_id=f"p{position}",
+            telegram_message_id=10 + position,
+            item_id=item_id,
+            question=question,
+        )
+
+    await practice.record_poll_answer("p0", "42", [lesson.quiz[0].correct_option])
+    await practice.record_poll_answer("p1", "42", wrong_option(lesson, 1))
+
+    async with session_scope(sessions) as session:
+        kinds = (await session.scalars(select(EvidenceRow.kind).order_by(EvidenceRow.id))).all()
+    assert kinds == ["quiz_answer", "probe"]
+
+
 async def test_profile_inputs_and_versions(sessions: SessionFactory, lesson: Lesson) -> None:
     practice, _, item_id = await _quiz_setup(sessions, lesson)
     await practice.record_poll_answer("p0", "42", [lesson.quiz[0].correct_option])
