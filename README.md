@@ -386,15 +386,16 @@ To rotate the bot token, change `TELEGRAM_BOT_TOKEN` in `.env` and run
 stack (see Backups); Redis needs nothing, the scheduler rebuilds the queue.
 
 **Load test.** `scripts/soak.py` puts N learners on the same minute and runs the
-real scheduler, worker and bot against a fake Telegram (`scripts/fake_telegram.py`,
+real scheduler, workers and bot against a fake Telegram (`scripts/fake_telegram.py`,
 which answers 429 like Telegram does above its limits) in a compose project of its
-own, then checks that every learner got the lesson exactly once:
+own, then checks that every learner got the step and the quiz after it exactly once.
+The overlay gives every service a dummy Claude key, so a run never pays for a model call:
 
 ```bash
 export POSTGRES_PORT=15432 REDIS_PORT=16379 JAEGER_UI_PORT=26686 JAEGER_GRPC_PORT=24317 JAEGER_OTLP_PORT=24318
 docker compose -p english-agent-soak -f docker-compose.yml -f docker-compose.soak.yml up -d --build
 docker compose -p english-agent-soak -f docker-compose.yml -f docker-compose.soak.yml \
-    run --rm soak python scripts/soak.py --learners 500
+    run --rm soak python scripts/soak.py --learners 2000
 docker compose -p english-agent-soak -f docker-compose.yml -f docker-compose.soak.yml down -v
 ```
 
