@@ -23,4 +23,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 ENV PATH="/app/.venv/bin:$PATH"
 
+# Nothing at run time needs root. The one directory written under /app is the disk sitemap cache
+# of command-line runs (CACHE_DIR); the heartbeat file lives in /tmp.
+RUN useradd --system --uid 10001 --no-create-home --home-dir /app app \
+    && mkdir -p /app/.cache \
+    && chown app /app/.cache
+USER app
+
 CMD ["python", "-m", "english_agent.bot"]
