@@ -545,6 +545,13 @@ async def _delivery_topic(session: AsyncSession, delivery_id: int) -> str | None
     )
 
 
+async def _asked_as_probe(session: AsyncSession, poll: QuizPollRow) -> bool:
+    """Whether the poll asked one of the day plan's probe questions (its reason is kept in the delivery's block)."""
+    block = await session.scalar(select(PracticeDeliveryRow.payload).where(PracticeDeliveryRow.id == poll.delivery_id))
+    questions = (block or {}).get("questions") or []
+    return poll.position < len(questions) and questions[poll.position].get("reason") == "probe"
+
+
 async def _add_evidence(
     session: AsyncSession,
     *,
@@ -2446,7 +2453,8 @@ class PracticeRepo:
             await _add_evidence(
                 session,
                 learner_id=learner.id,
-                kind="quiz_answer",
+                # A probe's answer is evidence of its own kind: it is what moves a hypothesis.
+                kind="probe" if await _asked_as_probe(session, poll) else "quiz_answer",
                 source_ref=f"quiz_answer:{answer_id}",
                 occurred_at=now,
                 lesson_topic_id=await _delivery_topic(session, poll.delivery_id),
