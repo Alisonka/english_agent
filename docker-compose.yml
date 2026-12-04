@@ -191,6 +191,8 @@ services:
       - "127.0.0.1:${JAEGER_OTLP_PORT:-4318}:4318" # OTLP/HTTP (what this project uses)
     environment:
       - COLLECTOR_OTLP_ENABLED=true
+      # In-memory storage keeps every trace by default: with a trace per job that is unbounded growth.
+      - MEMORY_MAX_TRACES=${JAEGER_MAX_TRACES:-50000}
     restart: unless-stopped
 
 volumes:
