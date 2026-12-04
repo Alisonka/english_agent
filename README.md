@@ -1,10 +1,19 @@
 # english-agent
 
-Daily A2 English grammar lessons, researched from curated Russian-language
-learning sites and written up by an LLM. The project researches a grammar topic
-against live sources, then produces a structured, validated lesson.
+A personal English grammar tutor in Telegram for Russian-speaking learners, A2 to C1. Every day
+a learner gets one short step of a topic, a quiz on it an hour later and a translation task in
+the evening; what they get tomorrow depends on how today went. The grammar is researched from
+curated Russian-language learning sites and every piece of content is checked by a second model
+before anyone sees it.
+
+One rule runs through the code: **the model proposes, code checks and records.** A model never
+writes to the database, never grades its own work and never decides a number that code can
+compute (review dates, exam verdicts, limits). PostgreSQL holds every fact; Redis only the job
+queue, de-duplication keys and the shared rate budget.
 
 ## How it works
+
+Content is written once per topic and level and shared by every learner who reaches it:
 
 ```mermaid
 flowchart LR
@@ -15,12 +24,29 @@ flowchart LR
     plan --> steps["write_step x N (+ re-teach) and write_summary"]
     steps --> critic["Critic (second model): accept, or one rewrite"]
     critic -->|"checked"| content["Validated TopicContent (JSON)"]
-    content --> telegram["Telegram (one step a day, then the cheat sheet)"]
+```
+
+The route through that content is each learner's own:
+
+```mermaid
+flowchart LR
+    evidence[("evidence: every answer, grade, question")] --> evening{"evening: does the day need judgement?"}
+    evening -->|"a repeated failure, a suspected gap, a return"| mentor["Mentor (agent) + policy layer"]
+    evening -->|"an ordinary day"| policy["deterministic policy"]
+    mentor --> dayplan["day plan (what, and why)"]
+    policy --> dayplan
+    dayplan --> morning["morning: the step, or a review day, or an exam"]
+    morning --> quiz["quiz polls, +1 h"]
+    quiz --> translation["translation task, evening"]
+    translation --> grade["grade, with a dispute button"]
+    quiz --> evidence
+    grade --> evidence
 ```
 
 - **Research** ([src/english_agent/research/](src/english_agent/research/)): an
   agent crawls sitemaps and reads grammar articles from three curated sources
-  (`englex.ru`, `skyeng.ru`, `skysmart.ru`), returning structured notes.
+  (`englex.ru`, `skyeng.ru`, `skysmart.ru`), returning structured notes. It can fetch only pages
+  of those sites that its own search returned; every redirect is checked against the same list.
 - **Generation** ([src/english_agent/session_runner.py](src/english_agent/session_runner.py)):
   a topic is taught over **1–4 short daily steps**, not one long lesson. The planner
   ([topic_planner.py](src/english_agent/topic_planner.py)) splits the research notes into ordered
@@ -33,19 +59,41 @@ flowchart LR
   quiz question itself (a key that differs from its answer blocks the step) and sends a step
   with blocking issues back for one rewrite; a step still rejected fails the run, which is
   retried later. The runner holds the run to `CONTENT_RUN_MAX_CALLS` / `CONTENT_RUN_MAX_COST_USD`
-  and stores a report of it (stages, calls, cost, rewrites) in `lesson_contents.run`. The whole
-  `TopicContent` is written once per (topic, level) and shared. Provenance and `sources` are code-owned. Lessons stored in
-  the old single-lesson schema (`Lesson`) are still read, but no longer written.
+  and stores a report of it (stages, calls, cost, rewrites) in `lesson_contents.run`. Provenance
+  and `sources` are code-owned. Days stored in the old single-lesson schema (`Lesson`) are still
+  read and practiced, but no longer written.
+- **The day plan** ([models/plan.py](src/english_agent/models/plan.py)): what one learner does on
+  one day and why, as a document code can check and replay: a step of a topic (new, the next one,
+  a re-teach, a remedial on a weak prerequisite, a contrast of two confused constructions), a
+  review day, an exam or a light day, plus what the practice leans on. The Mentor plans in the
+  evening and the policy is code, so the morning never waits for a model.
+  - The deterministic policy ([day_plan.py](src/english_agent/day_plan.py),
+    [progression.py](src/english_agent/progression.py)) plans every ordinary day: the next step,
+    a re-teach of a step whose accuracy stays below 60 % over two days, the next topic from the
+    frontier of the prerequisite graph ([topic_graph.py](src/english_agent/topic_graph.py),
+    `curriculum/prerequisites.yaml`).
+  - The **Mentor** ([mentor.py](src/english_agent/mentor.py), `MENTOR_MODE`, `MENTOR_MODEL`) is an
+    agent that plans the days that need judgement ([mentor_triggers.py](src/english_agent/mentor_triggers.py):
+    a repeated failure, a suspected gap in a prerequisite, a return after a pause, a hypothesis
+    waiting for evidence). It reads the learner's state through tools, may ask the
+    **Diagnostician** ([diagnostician.py](src/english_agent/diagnostician.py)) why a mistake keeps
+    happening, order a remedial lesson or exercises written to the gap
+    ([composer.py](src/english_agent/composer.py), checked by the Critic), keeps a journal with
+    expectations code scores later ([mentor_memory.py](src/english_agent/mentor_memory.py)), and
+    commits a plan. Every plan passes the policy layer ([policies.py](src/english_agent/policies.py):
+    prerequisites, the day's load, a minimum of due reviews, exam rules, evidence that exists); a
+    refused plan goes back to the Mentor naming the rule. A session has limits on steps, subagent calls, model calls, cost and
+    time; when it produces no plan, the deterministic policy plans the day. `MENTOR_MODE=shadow`
+    stores the Mentor's plan beside the executed one for comparison.
+- **Pipeline** ([src/english_agent/pipeline.py](src/english_agent/pipeline.py)): executes the day
+  plan in the morning: sends the step (or a review quiz, or starts an exam) and a finished topic's
+  cheat sheet. A day that is not simply the course's next step opens with one or two sentences on
+  what today is and why; `/why` repeats them.
 - **Telegram** ([src/english_agent/telegram/](src/english_agent/telegram/)): renders a
   step as one short HTML message (a hook, one key idea, three examples with the Russian
   behind a spoiler, a self-check, a progress bar and a "tomorrow" teaser) and the cheat
-  sheet with the learner's weak points, and sends them through the Bot API.
-- **Pipeline** ([src/english_agent/pipeline.py](src/english_agent/pipeline.py)): walks
-  the course one step a day ([progression.py](src/english_agent/progression.py)),
-  advancing by step, re-teaching a step whose accuracy stays below 60 % over two days,
-  and sending a topic's cheat sheet when the learner moves on. A day that is not simply the
-  course's next step (a re-teach, anything the Mentor planned) opens with one or two sentences
-  on what today is and why; `/why` repeats them.
+  sheet with the learner's weak points, and sends them through the Bot API under a rate budget
+  shared by every process.
 - **Practice** ([src/english_agent/practice.py](src/english_agent/practice.py),
   [src/english_agent/practice_select.py](src/english_agent/practice_select.py),
   [src/english_agent/grader.py](src/english_agent/grader.py)): what a day's practice reviews
@@ -54,17 +102,40 @@ flowchart LR
   questions on today's step, one on the topic's least-recalled earlier step and one to three
   older items that are due (most overdue first, else the least recalled); the translation task
   (`TRANSLATION_SEND_TIME`) adds to two sentences on today's step one on an item missed in that
-  morning's quiz, else a due one. Questions asked in the last 60 days are avoided.
+  morning's quiz, else a due one. Questions asked in the last 60 days are avoided. The day plan
+  can lean it: focus items, probe questions, a quiz size.
   Poll answers and the translation are stored, wrong answers go to the `errors` table, and
   the translation is graded by `GRADER_MODEL` (corrections and an explanation in Russian,
   with a button to dispute the grade).
+- **The Arbiter** ([arbiter.py](src/english_agent/arbiter.py), `ARBITER_MODEL`): a disputed grade
+  is checked again by a stronger model that sees neither the first verdict nor the notes on the
+  learner. A sentence it accepts is overturned and the data is compensated: the error and the
+  evidence are cancelled, the ability move is taken back, the memory card is rebuilt.
+- **The learner model**: every answer, grade, exam result and question is one row of `evidence`.
+  From it code keeps FSRS memory cards per item ([srs.py](src/english_agent/srs.py)), an ability
+  estimate and each question's difficulty ([knowledge.py](src/english_agent/knowledge.py), an Elo
+  step per answer), a status per topic, and a versioned profile with what keeps going wrong
+  ([profile.py](src/english_agent/profile.py), [reflector.py](src/english_agent/reflector.py)).
+- **Placement and exams** ([placement.py](src/english_agent/placement.py),
+  [examiner.py](src/english_agent/examiner.py), [adaptive.py](src/english_agent/adaptive.py)):
+  `/placement` is 15–25 adaptive questions that credit whole levels and set the starting frontier.
+  An exam on a block of studied topics is run and scored by code, one adaptive poll at a time;
+  `EXAMINER_MODEL` only writes the summary. A level change is offered, and confirmed by the learner.
+- **The Interlocutor** ([interlocutor.py](src/english_agent/interlocutor.py), `TUTOR_MODEL`):
+  `/ask` answers a question about the material from the checked steps the learner was sent and
+  their recent errors, with read-only tools and a daily limit.
+- **Evaluation** ([scenarios.py](src/english_agent/scenarios.py),
+  [simulator.py](src/english_agent/simulator.py), [mentor_eval.py](src/english_agent/mentor_eval.py),
+  [evals/datasets/](evals/datasets/)): decision scenarios the policy and the Mentor are scored on,
+  synthetic learners with a planted gap to compare deciders over weeks, and golden sets of known
+  false claims the Critic must catch.
 
 ## Reproducibility (provenance)
 
-Every `Lesson` and `ResearchResult` carries a `provenance` passport so you can
-trace exactly how it was produced: the pipeline version, the LLM model id, the
-content fingerprints of the prompts used, the data schema version, and the
-curriculum version. Component versions live in one place,
+Every model output that is stored (research notes, a step, a cheat sheet, a review, a grade,
+a day plan, a diagnosis) carries a `provenance` passport so you can trace exactly how it was
+produced: the pipeline version, the LLM model id, the content fingerprints of the prompts used,
+the data schema version, and the curriculum version. Component versions live in one place,
 [src/english_agent/versions.py](src/english_agent/versions.py). Bump a
 `SCHEMA_VERSIONS` entry when a model's shape changes; prompt fingerprints update
 automatically from the prompt files.
@@ -182,7 +253,15 @@ Configuration is read from environment variables or a local `.env` file (see
 | `CRITIC_MODEL` | no | `claude-sonnet-5-5` | Model that reviews every written step and cheat sheet; empty turns the Critic off |
 | `CRITIC_EFFORT` | no | `medium` | Claude API `output_config.effort` for the Critic |
 | `CRITIC_MAX_REVISIONS` | no | `1` | Rewrites the Critic may ask for per step before the run fails |
+| `MENTOR_MODE` | no | `off` | `off`: the deterministic policy plans every day; `shadow`: the Mentor plans too and its plan is stored beside the executed one; `live`: its plan runs |
+| `MENTOR_MODEL` / `MENTOR_EFFORT` | no | `claude-opus-5-5` / `high` | Model of the Mentor and its `output_config.effort` |
 | `MENTOR_TRIGGERS` | no | `events` | `events`: a Mentor session only for a repeated failure, a suspected gap, a return or an open hypothesis; `always`: every day with new evidence |
+| `MENTOR_EVENING_TIME` | no | `21:00` | Local time the evening planning starts (within the next 10 minutes) |
+| `MENTOR_MAX_STEPS` / `MENTOR_MAX_SUBAGENTS` / `MENTOR_MAX_CALLS` | no | `12` / `3` / `30` | Limits of one Mentor session: orchestrator steps, subagent calls, model calls (subagents included) |
+| `MENTOR_MAX_COST_USD` / `MENTOR_TIMEOUT_SECONDS` | no | `0.5` / `300` | Cost and time one Mentor session may spend before the policy plans the day instead |
+| `ARBITER_MODEL` / `ARBITER_EFFORT` | no | `claude-opus-5-5` / `high` | Model that rules on a disputed grade; empty turns the Arbiter off (a dispute is only recorded) |
+| `TUTOR_MODEL` / `TUTOR_DAILY_LIMIT` | no | `claude-sonnet-5-5` / `10` | Model that answers `/ask`, and questions per learner per day; an empty model turns it off |
+| `EXAMINER_MODEL` | no | `claude-sonnet-5-5` | Model that writes an exam report's summary (verdicts are code's); empty uses templates |
 | `CONTENT_RUN_MAX_CALLS` / `CONTENT_RUN_MAX_COST_USD` | no | `60` / `2.0` | Limits of one topic's content run (research, writing, reviews) |
 | `REFLECTOR_MODEL` | no | `claude-sonnet-5-5` | Model that reads a learner's new errors and names what keeps going wrong; empty turns the Reflector off |
 | `REFLECTOR_EFFORT` | no | `medium` | Claude API `output_config.effort` for the Reflector |
@@ -218,7 +297,7 @@ See [.env.example](.env.example) for the full template.
 
 ## Usage
 
-Topic ids come from [curriculum/a2_topics.yaml](curriculum/a2_topics.yaml).
+Topic ids come from the level's file in [curriculum/](curriculum/), e.g. [a2_topics.yaml](curriculum/a2_topics.yaml).
 
 Run the full pipeline (research + write a lesson + send it to Telegram):
 
@@ -227,8 +306,8 @@ uv run python -m english_agent.pipeline --topic there_is_are
 ```
 
 Add `--no-send` to only print the lesson without sending it. Without `--topic`
-the pipeline sends the learner's next topic: the first topic of their level, by
-order, they have not had yet, so a failed day, a pause or a missed day never loses
+the pipeline executes the learner's plan for the day, as the morning job does: the
+next step of their course, so a failed day, a pause or a missed day never loses
 a topic. The learner is `TELEGRAM_CHAT_ID` unless `--chat` names another one.
 `--no-send` without `--topic` previews the topic of a course day instead, counted
 from `CURRICULUM_START_DATE` (`--date YYYY-MM-DD` picks the day). After the last
@@ -251,10 +330,13 @@ learner keeps their own schedule; `LESSON_SEND_TIME`, `TRANSLATION_SEND_TIME`,
 | --- | --- |
 | `/start` | Register and start the course (again, after blocking the bot) |
 | `/level`, `/mylevel` | Pick or show the CEFR level; progress is kept per level |
+| `/placement` | A 15–25 question adaptive test that sets the level and credits what is already known |
 | `/time 09:00` | When the daily lesson comes, in the learner's time zone |
 | `/translation 18:00` | When the translation task comes (at least `PRACTICE_GAP_MINUTES` after the quiz) |
 | `/timezone Europe/Moscow` | The learner's IANA time zone |
+| `/ask <question>` | Ask about the material already studied (`TUTOR_DAILY_LIMIT` a day) |
 | `/why` | Why today's lesson is what it is: the reason recorded with the day's plan |
+| `/goal`, `/interests football, IT` | Why the learner studies, and themes for the exercises written for them |
 | `/pause`, `/resume` | Stop and resume lessons and practice |
 | `/status` | The current settings |
 
@@ -411,30 +493,52 @@ docker compose -p english-agent-soak -f docker-compose.yml -f docker-compose.soa
 Storage is PostgreSQL through SQLAlchemy 2.0 (async, psycopg 3), see
 [src/english_agent/storage/](src/english_agent/storage/). Repositories return the
 pydantic records from [models/storage.py](src/english_agent/models/storage.py);
-ORM objects stay inside the package. Tables: `learners` (with each learner's
-schedule), `lesson_contents`, `lessons`, the practice tables, and the learner model:
+ORM objects stay inside the package. Every write that could happen twice (a job delivered
+again, a repeated update from Telegram) is made idempotent by a unique key or a claim row.
 
-- `lesson_contents` — a lesson written once per topic, level and *recipe* and sent
-  to every learner who reaches that topic ([content.py](src/english_agent/content.py)):
-  research and writing cost up to ~14 Claude calls, so they run once per topic and
-  level, not once per learner. The recipe key combines the lesson schema version,
-  the research and writer prompt fingerprints and both models; changing any of them
-  makes new content. A claim row makes sure one worker writes it while the others
-  wait; a dead worker's claim is taken over after `CONTENT_GENERATION_STALE_MINUTES`,
+Content, shared by all learners:
+
+- `lesson_contents` — a topic's content (every step, each step's re-teach, the cheat sheet),
+  written once per topic, level and *recipe* and sent to every learner who reaches that topic
+  ([content.py](src/english_agent/content.py)): a content run costs tens of Claude calls, so it
+  runs once per topic and level, not once per learner. The recipe key combines the content schema
+  version, the fingerprints of every prompt of the run and the models (the Critic's too);
+  changing any of them makes new content. A claim row makes sure one worker writes it while the
+  others wait; a dead worker's claim is taken over after `CONTENT_GENERATION_STALE_MINUTES`,
   a failed attempt is retried after the same cool-down, and a topic whose
-  `JOB_MAX_ATTEMPTS` attempts all failed is skipped. Lessons sent before this
-  became content keyed `legacy` (migration 0005).
-- `lessons` — one per learner and day: status, Telegram message ids and the
-  `content_id` that was sent (the lesson JSON is still copied into `payload` too).
+  `JOB_MAX_ATTEMPTS` attempts all failed is skipped.
+- `content_orders` — a remedial or contrast lesson the Mentor ordered, written in the background
+  and shared per brief; `exercise_bank` — exercises composed to order: those without a personal
+  theme join the item's shared bank.
+- `items` — one per taught step, `<topic_id>:<slug>` ([items.py](src/english_agent/items.py); a
+  day in the old single-lesson format has `<topic_id>:core`): the unit that reviews and errors
+  attach to. `question_stats` — each bank question's difficulty, calibrated on every learner's answers.
 
-- `items` — one core item per taught topic, `<topic_id>:core`, created when the
-  lesson is sent ([items.py](src/english_agent/items.py)); the unit that reviews
-  and errors attach to.
+One learner's course:
+
+- `learners` — the level, the schedule, the goal and interests.
+- `day_plans` — the plan for each day and how it was made: committed once, then only executed.
+  A Mentor session's trajectory (its tool calls, their results, the rules that refused a draft)
+  is stored with it.
+- `lessons` — one per learner and day: status, Telegram message ids and the `content_id` that
+  was sent (the step's JSON is copied into `payload` too, so what a learner saw is on record).
+- `practice_deliveries`, `quiz_polls`, `quiz_answers`, `translation_answers` — the day's quiz and
+  translation task: claimed before they are sent, with every answer and grade.
+- `exams`, `exam_polls` — an exam or a placement test as it runs: its pool, the answers, the
+  running ability estimate.
+
+What is known about the learner:
+
+- `evidence` — one row per event that tells something about the learner (a quiz answer, a graded
+  sentence, an exam answer, a probe question, a question to the tutor, a missed day, a dispute).
+  Every decision of an agent cites these ids, and code refuses a citation that does not exist.
 - `cards`, `review_logs` — FSRS-6 state per learner and item
   ([srs.py](src/english_agent/srs.py), the `fsrs` package with learning steps off).
   Every quiz answer and every graded translation sentence is one rating (correct ->
   good, wrong -> again), applied in the same transaction as the answer; `source_ref`
   makes a replayed event a no-op.
+- `learner_abilities` — an overall rating and an offset per tag group (tenses, articles, …);
+  `topic_marks` — topics credited by the placement test or confirmed by an exam.
 - `errors` — wrong answers and corrected sentences, each pointing at its item.
 - `learner_profiles` — append-only versions of the profile
   ([models/profile.py](src/english_agent/models/profile.py)): weak items, error
@@ -446,6 +550,9 @@ schedule), `lesson_contents`, `lessons`, the practice tables, and the learner mo
   the grader. For 14 days that `reflection` steers the learner's practice (a focus item that is
   due or weak gets the first review slot), the grader's explanations (never its verdicts) and the
   hints in the cheat sheet.
+- `journal_entries`, `hypotheses`, `dossiers` — the Mentor's memory: its decisions with the
+  expectations code scores when they come due, what it suspects about the learner, and a short
+  dossier the journal is folded into.
 
 Migrations are managed by [Alembic](migrations/):
 
@@ -498,40 +605,64 @@ release history.
 
 ```
 src/english_agent/
-  bot/             # the bot process: aiogram dispatcher, update handlers, polling or webhook
-  jobs/            # TaskIQ broker, scheduler tick, job bodies, de-duplication keys
-  planning.py      # when is what due (pure rules the scheduler applies)
-  health.py        # heartbeat file for container healthchecks
-  metrics.py       # Prometheus metrics; alerts.py: operational alerts to ADMIN_CHAT_ID
-  config.py        # runtime settings (env / .env)
-  content.py       # shared lesson content: recipe key, claim owner
-  grader.py        # learner's translation -> validated TranslationGrade
-  grading.py       # grade a stored answer, save it, show it (bot or job)
-  items.py         # a taught step -> its item in the `items` table
-  logs.py          # logging setup: text or JSON, bound context fields, trace ids
-  profile.py       # learner profile: computed from answers, errors and cards; versioned
-  srs.py           # spaced repetition (FSRS-6 via py-fsrs): ratings, scheduling
-  paths.py         # repo-relative paths
-  pipeline.py      # topic -> research -> lesson -> Telegram -> lessons table
-  practice.py      # quiz and translation task after the lesson (scheduling, sending)
-  planner.py       # what a day's practice reviews, from the learner's cards (pure rules)
-  reflector.py     # a learner's recurring mistakes, from their new errors (LLM, in the profile refresh)
-  topic_planner.py # research notes -> the topic's 1-4 steps (LLM)
-  tracing.py       # OpenTelemetry setup (opt-in OTLP export)
+  bot/              # the bot process: aiogram dispatcher, update handlers, polling or webhook
+  jobs/             # TaskIQ broker (three streams), the scheduler tick, job bodies, de-duplication keys
+  llm/              # the Claude client, the tool loop with its budget, token-cost estimate
+  models/           # pydantic models: every data shape that is stored or crosses a model call
+  prompts/          # system prompts (their fingerprints are part of each output's provenance)
+  research/         # research agent, its tools, sitemaps, the allowed sites
+  storage/          # PostgreSQL: SQLAlchemy mappings, repositories
+  telegram/         # HTML rendering, the aiogram sender, outgoing rate limits
+
+  # content, written once per topic and level
   session_runner.py # research -> topic plan -> steps -> Critic -> cheat sheet (TopicContent), budget, report
-  critic.py        # second-model review of steps and cheat sheets
-  llm/             # Anthropic (Claude) client + token-cost estimate
-  models/          # pydantic models (curriculum, lesson, practice, golden, storage records)
-  prompts/         # system prompts
-  research/        # research agent, tools, sitemaps, sources
-  storage/         # PostgreSQL: SQLAlchemy mappings, repositories
-  telegram/        # HTML rendering, the aiogram sender, outgoing rate limits
-migrations/        # Alembic migrations
-deploy/systemd/    # backup timer units
-scripts/           # pg_backup.sh, fake_telegram.py and soak.py (load test)
-curriculum/        # A2 / B1 topic definitions
-evals/datasets/    # evaluation goldens
-tests/             # test suite
+  topic_planner.py  # research notes -> the topic's 1-4 steps (LLM)
+  step_writer.py    # one step and its re-teach variant (LLM); summary_writer.py: the cheat sheet
+  critic.py         # second-model review of steps and cheat sheets
+  composer.py       # exercises written to order for one gap, checked by the Critic
+  content.py        # shared content: recipe key, claim owner
+
+  # one learner's day
+  day_plan.py       # the deterministic plan of a day; progression.py: which step comes next
+  mentor.py         # the agent that plans the days needing judgement; mentor_triggers.py: which days
+  mentor_memory.py  # journal expectations and hypotheses, scored and aged by code
+  policies.py       # rules every day plan must pass, and the plan dry-run
+  diagnostician.py  # why a mistake keeps happening (the Mentor's subagent)
+  pipeline.py       # the morning: execute the plan, send the step, the cheat sheet
+  practice.py       # the quiz and the translation task: what is due, sending
+  planner.py        # what a day's practice reviews, from the learner's cards (pure rules)
+  practice_select.py # which questions and sentences, from the step banks
+  grader.py         # a translation -> validated TranslationGrade; grading.py: store and show it
+  arbiter.py        # the independent second opinion on a disputed grade
+  examiner.py       # exams; placement.py: the placement test; adaptive.py: their question choice
+  interlocutor.py   # /ask: answers from the checked content
+
+  # the learner model
+  items.py          # a taught step -> its item in the `items` table
+  srs.py            # spaced repetition (FSRS-6 via py-fsrs): ratings, scheduling
+  knowledge.py      # ability and question difficulty (an Elo step per answer), topic statuses
+  topic_graph.py    # prerequisites between topics, the learner's frontier
+  profile.py        # learner profile: computed from answers, errors and cards; versioned
+  reflector.py      # a learner's recurring mistakes, from their new errors (LLM, in the profile refresh)
+
+  # evaluation
+  scenarios.py      # decision scenarios; simulator.py: synthetic learners; mentor_eval.py: the Mentor on both
+
+  # the process
+  config.py         # runtime settings (env / .env)
+  planning.py       # when is what due (pure rules the scheduler applies)
+  logs.py           # logging setup: text or JSON, bound context fields, trace ids
+  tracing.py        # OpenTelemetry setup (opt-in OTLP export)
+  metrics.py        # Prometheus metrics; alerts.py: operational alerts to ADMIN_CHAT_ID
+  health.py         # heartbeat file for container healthchecks; watchdog.py: is the tick alive
+  versions.py       # schema versions, prompt fingerprints, provenance
+  paths.py          # repo-relative paths
+migrations/         # Alembic migrations
+deploy/             # Prometheus scrape config and alert rules, Alertmanager, Grafana; systemd backup units
+scripts/            # pg_backup.sh, fake_telegram.py and soak.py (load test)
+curriculum/         # topics of A2, B1, B2 and C1, and the prerequisites between them
+evals/datasets/     # golden sets and the Mentor's decision scenarios
+tests/              # test suite
 ```
 
 ## License

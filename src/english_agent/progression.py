@@ -1,9 +1,9 @@
 """Where a learner is in the course: which step comes next, and whether a step needs re-teaching.
 
 Pure functions over the learner's sent steps (`SentStep`) and their per-item accuracy, so the
-rules are tested without a database. `next_step` replaces `next_topic` for the step-based course:
-it advances within a topic, inserts a re-teach when a step is not sticking, and signals when the
-learner is leaving a finished topic (so its cheat sheet can be sent).
+rules are tested without a database. `next_step` advances within a topic, inserts a re-teach
+when a step is not sticking, and signals when the learner is leaving a finished topic (so its
+cheat sheet can be sent).
 """
 
 from __future__ import annotations
