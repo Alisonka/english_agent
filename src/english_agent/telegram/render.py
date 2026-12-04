@@ -246,12 +246,13 @@ def _step_example_line(example: StepExample) -> str:
     return f"✅ {highlight(example)} — <tg-spoiler>{_e(example.ru)}</tg-spoiler>"
 
 
-def render_step(step: LessonStep) -> str:
-    """One step as a short, scannable Telegram HTML message."""
+def render_step(step: LessonStep, reason_ru: str = "") -> str:
+    """One step as a short, scannable Telegram HTML message; `reason_ru` (why this today) opens it."""
     message = step.message
     header = f"📘 <b>{_e(step.title_en)}</b> · шаг {step.index} из {step.total} {progress_bar(step.index, step.total)}"
     subtitle = f"<i>{_e(step.title_ru)}</i>" + (" · ещё раз, по-другому" if step.variant == "alt" else "")
-    lines = [header, subtitle, "", f"❓ {_e(message.hook_ru)}", f"💡 <b>{_e(message.key_idea_ru)}</b>"]
+    lines = [f"🧭 <i>{_e(reason_ru)}</i>", ""] if reason_ru else []
+    lines += [header, subtitle, "", f"❓ {_e(message.hook_ru)}", f"💡 <b>{_e(message.key_idea_ru)}</b>"]
     if message.form:
         lines.append(f"📐 <code>{_e(message.form)}</code>")
     lines.append("")

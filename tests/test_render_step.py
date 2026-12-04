@@ -20,6 +20,12 @@ def test_render_step_alt_marks_the_reteach() -> None:
     assert "ещё раз, по-другому" in render_step(CONTENT.step(1, "alt"))
 
 
+def test_render_step_opens_with_the_reason_for_the_day_when_there_is_one() -> None:
+    message = render_step(CONTENT.step(1), "Вчера <there is> не дался: разберём его ещё раз.")
+    assert message.startswith("🧭 <i>Вчера &lt;there is&gt; не дался: разберём его ещё раз.</i>\n\n📘")
+    assert render_step(CONTENT.step(1)).startswith("📘")
+
+
 def test_render_step_last_step_has_no_teaser() -> None:
     assert "Завтра" not in render_step(CONTENT.step(2))
 

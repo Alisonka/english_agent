@@ -248,6 +248,7 @@ async def run_lesson_for_learner(
         progress = topic_progress(sent)
         accuracy = await _step_accuracy(stores, learner.id, [step.item_key for step in sent])
         brief: ContentBrief | None = None  # set when the day's step is an ordered remedial or contrast
+        reason = ""  # the plan's "what today and why", shown above the step
         if topic_id:
             topic = next((item for item in curriculum.topics if item.id == topic_id), None)
             if topic is None:
@@ -282,6 +283,8 @@ async def run_lesson_for_learner(
                 log.error("the plan names unknown topic %r", choice.topic_id)
                 return FAILED
             nxt, topic = found, found.topic
+            if choice is plan.step and _says_why(plan):
+                reason = plan.explanation_ru
         span.set_attribute("topic.id", topic.id)
         span.set_attribute("step.index", nxt.index)
         span.set_attribute("step.variant", nxt.variant)
@@ -339,7 +342,7 @@ async def run_lesson_for_learner(
         await stores.lessons.start_sending(row.id, content.id, step)
         try:
             if not already_sent:
-                message_id = await sender.send_text(chat_id, render_step(step))
+                message_id = await sender.send_text(chat_id, render_step(step, reason))
                 await stores.lessons.add_message_id(row.id, message_id)
         except TelegramForbiddenError as error:
             log.info("chat blocked the bot, deactivating: %s", error)
@@ -362,6 +365,12 @@ async def run_lesson_for_learner(
         except SQLAlchemyError as error:
             log.warning("could not record the item for %s: %s", step.item_key, error)
         return OK
+
+
+def _says_why(plan: DayPlan) -> bool:
+    """Whether the step opens with the plan's reason: the Mentor's always does, the policy's only on a
+    re-teach. Its ordinary days ("the next step of the course") would repeat the step's own header."""
+    return plan.source == "agent" or plan.day_type == "reteach"
 
 
 async def _practice_day(

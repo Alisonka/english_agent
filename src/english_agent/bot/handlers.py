@@ -8,6 +8,7 @@ handed to `BotDeps.jobs`.
 
 from __future__ import annotations
 
+import html
 import logging
 from datetime import UTC, datetime
 from typing import cast
@@ -49,6 +50,7 @@ HELP = (
     "• /translation 18:00 — во сколько присылать задание на перевод\n"
     "• /timezone Europe/Moscow — твой часовой пояс\n"
     "• /ask вопрос — спросить про пройденное\n"
+    "• /why — почему сегодня именно это\n"
     "• /goal — зачем ты учишь английский\n"
     "• /interests футбол, IT — темы для упражнений\n"
     "• /pause и /resume — приостановить и продолжить уроки\n"
@@ -62,6 +64,7 @@ DISPUTED = "Спасибо! Оценку проверят ещё раз, нез�
 UNAVAILABLE_LEVEL = "Этот уровень пока недоступен."
 LEVEL_PREFIX = "level:"
 ASK_USAGE = "Напиши вопрос после команды, например: /ask почему здесь has, а не have?"
+NO_PLAN_YET = "На сегодня плана ещё нет: он появится вместе с уроком."
 GOAL_PREFIX = "goal:"
 GOAL_PROMPT = "Зачем ты учишь английский? От этого зависит, какие темы пойдут первыми."
 GOALS: dict[LearnerGoal, str] = {
@@ -84,6 +87,7 @@ COMMANDS: list[tuple[str, str]] = [
     ("translation", "Во сколько присылать задание на перевод"),
     ("timezone", "Часовой пояс"),
     ("ask", "Задать вопрос по материалу"),
+    ("why", "Почему сегодня именно это"),
     ("goal", "Зачем учишь английский"),
     ("interests", "Темы для упражнений"),
     ("pause", "Приостановить уроки"),
@@ -168,6 +172,15 @@ async def ask(message: Message, command: CommandObject, deps: BotDeps) -> None:
         return
     learner = await _learner(deps, chat_id)
     await deps.jobs.answer_question(learner.id, text)
+
+
+async def why(message: Message, deps: BotDeps) -> None:
+    """What the learner does today and why: the reason recorded with the day's plan."""
+    chat_id = str(message.chat.id)
+    learner = await _learner(deps, chat_id)
+    record = await deps.stores.plans.get(learner.id, local_today(learner.timezone, datetime.now(UTC)))
+    reason = record.plan.explanation_ru if record is not None and record.plan is not None else ""
+    await deps.sender.send_text(chat_id, html.escape(reason, quote=False) if reason else NO_PLAN_YET)
 
 
 async def goal(message: Message, deps: BotDeps) -> None:
@@ -341,6 +354,7 @@ def build_router() -> Router:
     router.message.register(set_timezone, Command("timezone"))
     router.message.register(placement, Command("placement"))
     router.message.register(ask, Command("ask"))
+    router.message.register(why, Command("why"))
     router.message.register(goal, Command("goal"))
     router.message.register(set_interests, Command("interests"))
     router.message.register(pause, Command("pause", "resume"))
