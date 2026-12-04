@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, SecretStr, field_validator  # SecretStr прячет значение при печати/логировании
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from english_agent.models.cefr import Cefr
@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     content_run_max_cost_usd: float = Field(default=2.0, gt=0)
 
     cache_dir: Path = Path(".cache")
-    sitemap_ttl_days: int = 7  # сколько дней карта сайта (sitemap) считается «свежей» до повторной загрузки
+    sitemap_ttl_days: int = 7  # days a cached sitemap stays fresh
     http_timeout_seconds: float = 20.0
     http_user_agent: str = "english-agent/0.1"
 
@@ -174,12 +174,7 @@ class Settings(BaseSettings):
         )
 
 
-@lru_cache(maxsize=2)  # кэширует (запоминает) результаты вызова функции
+@lru_cache(maxsize=2)
 def get_settings() -> Settings:
+    """The process's settings, read once: `Settings()` re-reads .env and the environment on every call."""
     return Settings()
-
-
-# Каждый вызов Settings() заново читает .env и переменные окружения и собирает объект.
-# Если get_settings() вызывается в нескольких местах, это повторная лишняя работа.
-# dependency injection (передача зависимостей): настройки создаются один раз
-# «на краю» программы и прокидываются внутрь.

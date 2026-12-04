@@ -42,20 +42,20 @@ from english_agent.versions import SCHEMA_VERSIONS, Provenance, build_provenance
 _PROMPT = (Path(__file__).resolve().parents[1] / "prompts" / "research_system.md").read_text(encoding="utf-8")
 
 
-@dataclass  # в dataclass аннотация типа не проверяется во время выполнения
+@dataclass
 class _State:
-    searches: dict[str, int] = field(default_factory=dict)  # счётчики по имени сайта (для лимитов)
+    searches: dict[str, int] = field(default_factory=dict)  # per site, for the limits
     fetches: dict[str, int] = field(default_factory=dict)
-    offered_urls: set[str] = field(default_factory=set)  # URL, которые уже предложены
-    fetched: dict[str, PageContent] = field(default_factory=dict)  # кеш страниц
-    trajectory: list[ToolCallRecord] = field(default_factory=list)  # история вызовов инструментов
+    offered_urls: set[str] = field(default_factory=set)  # what the searches returned: only these are fetched
+    fetched: dict[str, PageContent] = field(default_factory=dict)  # by URL: a page is fetched once
+    trajectory: list[ToolCallRecord] = field(default_factory=list)  # every tool call, in order
 
     @property
     def sites_checked(self) -> list[str]:
-        return [name for name in SITE_ORDER if name in self.searches]  # список сайтов, которые уже проверены
+        return [name for name in SITE_ORDER if name in self.searches]
 
     def unsearched_sites(self) -> list[str]:
-        return [name for name in SITE_ORDER if name not in self.searches]  # список сайтов, которые ещё не проверены
+        return [name for name in SITE_ORDER if name not in self.searches]
 
 
 class ResearchAgent:
