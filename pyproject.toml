@@ -1,7 +1,7 @@
 [project]
 name = "english-agent"
 version = "0.1.2"
-description = "Daily A2 English grammar lessons via Telegram"
+description = "A personal English grammar tutor in Telegram: daily steps, practice and spaced repetition"
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=1.15.0",
