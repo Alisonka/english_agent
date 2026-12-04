@@ -64,7 +64,7 @@ async def _startup(state: TaskiqState) -> None:
     settings = get_settings()
     if not settings.redis_url.get_secret_value():
         return  # the in-memory broker: whoever runs jobs in-process sets `state.deps` itself (tests)
-    configure_logging(settings)
+    configure_logging(settings, exclusive=True)
     state.tracing = configure_tracing(settings)
     serve_metrics(settings.metrics_port)
     state.deps = await open_worker_deps(settings)

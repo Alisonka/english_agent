@@ -103,7 +103,10 @@ def _aiohttp_request_hook(span: Span, params: aiohttp.TraceRequestStartParams) -
 def instrument_engine(engine: AsyncEngine) -> None:
     """Spans for the queries of this engine; a no-op while tracing is off (the no-op tracer)."""
     if isinstance(trace.get_tracer_provider(), TracerProvider):
-        SQLAlchemyInstrumentor().instrument(engine=engine.sync_engine, enable_commenter=False)
+        # The instrumentation declares SQLAlchemy < 2.1 and, on a newer one, logs an error and does
+        # nothing. Its engine event hooks work on 2.1 (tests/test_tracing.py runs a query through them),
+        # so the declared range is not checked; drop the flag once the package declares 2.1.
+        SQLAlchemyInstrumentor().instrument(engine=engine.sync_engine, enable_commenter=False, skip_dep_check=True)
 
 
 def configure_tracing(settings: Settings) -> TracerProvider | None:

@@ -13,13 +13,23 @@ from opentelemetry import trace
 from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from opentelemetry.instrumentation.redis import RedisInstrumentor
+from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from english_agent.config import Settings
-from english_agent.tracing import _aiohttp_request_hook, _redact, configure_tracing, get_tracer, record_model_output
+from english_agent.tracing import (
+    _aiohttp_request_hook,
+    _redact,
+    configure_tracing,
+    get_tracer,
+    instrument_engine,
+    record_model_output,
+)
 from test_research_agent import (
     ENGLEX_URL,
     GOOD_NOTES,
@@ -178,3 +188,19 @@ def test_the_bot_token_never_lands_on_an_aiohttp_span(spans: InMemorySpanExporte
     [finished] = spans.get_finished_spans()
     assert finished.attributes is not None
     assert finished.attributes["url.full"] == "https://api.telegram.org/bot<redacted>/sendMessage"
+
+
+async def test_database_queries_are_traced_on_the_installed_sqlalchemy(
+    database_url: str, spans: InMemorySpanExporter
+) -> None:
+    # The instrumentation declares an older SQLAlchemy than the lock file installs: this is the check
+    # that its hooks still work, which `instrument_engine` relies on.
+    engine = create_async_engine(database_url)
+    try:
+        instrument_engine(engine)
+        async with engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+    finally:
+        SQLAlchemyInstrumentor().uninstrument()
+        await engine.dispose()
+    assert "SELECT" in {span.name for span in spans.get_finished_spans()}
