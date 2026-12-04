@@ -39,6 +39,11 @@ services:
     depends_on:
       fake-telegram:
         condition: service_started
+  worker-interactive:
+    environment: *soak-env
+    depends_on:
+      fake-telegram:
+        condition: service_started
   scheduler:
     container_name: english-agent-soak-scheduler
 

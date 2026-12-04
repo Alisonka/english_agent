@@ -19,7 +19,7 @@ from english_agent.arbiter import arbitrate
 from english_agent.examiner import continue_exam
 from english_agent.grading import give_up_grading, grade_answer, refresh_profile_safely
 from english_agent.interlocutor import make_tutor
-from english_agent.jobs.broker import broker
+from english_agent.jobs.broker import BATCH_QUEUE, INTERACTIVE_QUEUE, broker
 from english_agent.jobs.dedup import (
     arbiter_key,
     content_key_for,
@@ -63,7 +63,7 @@ async def _job(deps: WorkerDeps, key: str, **fields: object) -> AsyncIterator[No
         await deps.dedup.release(key)
 
 
-@broker.task(task_name="schedule_tick", schedule=[{"cron": "* * * * *"}])
+@broker.task(task_name="schedule_tick", queue_name=INTERACTIVE_QUEUE, schedule=[{"cron": "* * * * *"}])
 async def schedule_tick(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> None:
     """Every minute: enqueue what is due. Enqueueing is de-duplicated, so overlapping ticks are harmless."""
     now = datetime.now(UTC)
@@ -94,7 +94,7 @@ async def schedule_tick(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> None:
         await deps.ticks.mark(now.timestamp())
 
 
-@broker.task(task_name="deliver_lesson")
+@broker.task(task_name="deliver_lesson", queue_name=BATCH_QUEUE)
 async def deliver_lesson(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> int:
     lesson_day = date.fromisoformat(day)
     async with _job(deps, lesson_key(learner_id, lesson_day), learner_id=learner_id):
@@ -106,7 +106,7 @@ async def deliver_lesson(learner_id: int, day: str, deps: WorkerDeps = TaskiqDep
                 return await run_lesson_for_learner(deps.runtime, learner, lesson_day)
 
 
-@broker.task(task_name="plan_day")
+@broker.task(task_name="plan_day", queue_name=BATCH_QUEUE)
 async def plan_day(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> str:
     """The Mentor's session for one learner's `day` (or the fallback plan when it cannot plan)."""
     plan_for = date.fromisoformat(day)
@@ -145,7 +145,7 @@ async def plan_day(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(w
             )
 
 
-@broker.task(task_name="deliver_practice")
+@broker.task(task_name="deliver_practice", queue_name=INTERACTIVE_QUEUE)
 async def deliver_practice(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> str | None:
     lesson_day = date.fromisoformat(day)
     async with _job(deps, practice_key(learner_id, lesson_day), learner_id=learner_id):
@@ -158,15 +158,19 @@ async def deliver_practice(learner_id: int, day: str, deps: WorkerDeps = TaskiqD
         )
 
 
-@broker.task(task_name="grade_translation", retry_on_error=True)
+@broker.task(task_name="grade_translation", queue_name=INTERACTIVE_QUEUE, retry_on_error=True)
 async def grade_translation(answer_id: int, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> bool:
     async with _job(deps, grading_key(answer_id), answer_id=answer_id):
+        # The profile refresh may call the Reflector: it runs on the batch queue, not in this learner-facing job.
+        async def refresh_later(learner_id: int) -> None:
+            await enqueue(deps.dedup, profile_key(learner_id), PROFILE_KEY_TTL, refresh_profile, learner_id)
+
         return await grade_answer(
-            deps.runtime.stores, deps.runtime.sender, deps.grade, answer_id, retry_transient=True, reflect=deps.reflect
+            deps.runtime.stores, deps.runtime.sender, deps.grade, answer_id, retry_transient=True, refresh=refresh_later
         )
 
 
-@broker.task(task_name="arbitrate_dispute", retry_on_error=True)
+@broker.task(task_name="arbitrate_dispute", queue_name=INTERACTIVE_QUEUE, retry_on_error=True)
 async def arbitrate_dispute(answer_id: int, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> str:
     async with _job(deps, arbiter_key(answer_id), answer_id=answer_id):
         if deps.arbiter is None:
@@ -174,7 +178,7 @@ async def arbitrate_dispute(answer_id: int, deps: WorkerDeps = TaskiqDepends(wor
         return await arbitrate(deps.runtime.stores, deps.runtime.sender, deps.arbiter, answer_id)
 
 
-@broker.task(task_name="answer_tutor_question")
+@broker.task(task_name="answer_tutor_question", queue_name=INTERACTIVE_QUEUE)
 async def answer_tutor_question(learner_id: int, text: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> None:
     runtime = deps.runtime
     tutor = make_tutor(runtime.settings, runtime.stores, runtime.sender, runtime.client)
@@ -183,7 +187,7 @@ async def answer_tutor_question(learner_id: int, text: str, deps: WorkerDeps = T
             await tutor(learner_id, text)
 
 
-@broker.task(task_name="continue_exam")
+@broker.task(task_name="continue_exam", queue_name=INTERACTIVE_QUEUE)
 async def continue_exam_job(exam_id: int, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> str:
     async with _job(deps, exam_key(exam_id), exam_id=exam_id):
         runtime = deps.runtime
@@ -196,13 +200,13 @@ async def continue_exam_job(exam_id: int, deps: WorkerDeps = TaskiqDepends(worke
         return await continue_exam(runtime.stores, runtime.sender, exam_id, writer)
 
 
-@broker.task(task_name="refresh_profile", retry_on_error=True)
+@broker.task(task_name="refresh_profile", queue_name=BATCH_QUEUE, retry_on_error=True)
 async def refresh_profile(learner_id: int, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> None:
     async with _job(deps, profile_key(learner_id), learner_id=learner_id):
         await refresh_profile_safely(deps.runtime.stores, learner_id, deps.reflect)
 
 
-@broker.task(task_name="prewarm_content", schedule=[{"cron": "17 */6 * * *"}])
+@broker.task(task_name="prewarm_content", queue_name=BATCH_QUEUE, schedule=[{"cron": "17 */6 * * *"}])
 async def prewarm_content(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> int:
     """Write ahead the next lesson of every active learner, so their send time never waits for the model."""
     runtime = deps.runtime
@@ -223,7 +227,7 @@ async def prewarm_content(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> int:
     return queued
 
 
-@broker.task(task_name="write_ordered_content", schedule=[{"cron": "*/20 * * * *"}])
+@broker.task(task_name="write_ordered_content", queue_name=BATCH_QUEUE, schedule=[{"cron": "*/20 * * * *"}])
 async def write_ordered_content_job(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> int:
     """The remedial and contrast lessons the Mentor ordered: written in the background, ready by morning."""
     if not await deps.dedup.claim("orders", CONTENT_KEY_TTL):
@@ -232,7 +236,7 @@ async def write_ordered_content_job(deps: WorkerDeps = TaskiqDepends(worker_deps
         return await write_ordered_content(deps.runtime, datetime.now(UTC))
 
 
-@broker.task(task_name="generate_content", retry_on_error=True)
+@broker.task(task_name="generate_content", queue_name=BATCH_QUEUE, retry_on_error=True)
 async def generate_content(topic_id: str, cefr: Cefr, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> str | None:
     async with _job(deps, content_key_for(topic_id, cefr), topic_id=topic_id, cefr=cefr):
         curriculum = load_curriculum(cefr)

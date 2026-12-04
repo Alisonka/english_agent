@@ -203,6 +203,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `TELEGRAM_WEBHOOK_URL` / `TELEGRAM_WEBHOOK_SECRET` / `TELEGRAM_WEBHOOK_PORT` | no | – / – / `8080` | Receive updates by webhook instead of long polling |
 | `ADMIN_CHAT_ID` | no | – | Chat that receives operational alerts |
 | `LESSON_CATCH_UP_HOURS` | no | `6` | A lesson not sent this long after its send time is not sent that day |
+| `JOB_QUEUE` | no | `batch` | The job stream this worker reads: `batch` or `interactive` (compose sets it) |
 | `JOB_MAX_ATTEMPTS` | no | `5` | Attempts of a failing background job |
 | `LESSON_CLAIM_STALE_MINUTES` | no | `10` | A lesson claimed this long ago by a dead worker is taken over |
 | `CONTENT_GENERATION_STALE_MINUTES` | no | `20` | A lesson being written this long ago by a dead worker is taken over |
@@ -278,6 +279,8 @@ Everything runs on the server (`ssh vpn`) as one docker compose stack, see
 - `worker` — `taskiq worker`: runs the jobs (lessons, practice, gradings, profile
   refreshes, writing lessons ahead), up to 16 at once; scale it with
   `docker compose up -d --scale worker=2`;
+- `worker-interactive` — the same worker on its own stream (`JOB_QUEUE=interactive`): gradings, disputes,
+  tutor answers, exams, practice and the scheduler's tick, so a content run never delays them;
 - `scheduler` — `taskiq scheduler`: exactly one; every minute it enqueues the job
   `schedule_tick`, which works out from PostgreSQL what is due and enqueues it;
   every six hours `prewarm_content` writes the next lesson of every active learner

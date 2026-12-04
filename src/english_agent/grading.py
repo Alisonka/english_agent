@@ -68,12 +68,14 @@ async def grade_answer(
     *,
     retry_transient: bool = False,
     reflect: Reflector | None = None,
+    refresh: Callable[[int], Awaitable[None]] | None = None,
 ) -> bool:
     """Grade a pending answer, store the result and show it; False when there was nothing to grade.
 
     The grader also sees the Reflector's current reading of the learner, for its explanations.
     With `retry_transient` (a queued job), a rate-limited or unreachable Claude API leaves the
     answer pending and re-raises, so the job is retried, until MAX_GRADING_ATTEMPTS are used.
+    `refresh` hands the profile refresh to someone else (the queue); without it, it runs here.
     """
     now = datetime.now(UTC)
     task = await stores.practice.begin_grading(answer_id, now)
@@ -100,7 +102,13 @@ async def grade_answer(
         return True
     graded = await stores.practice.finish_translation_answer(answer_id, result)
     await _show(sender, chat_id, message_id, render_grade(result), reply_markup=dispute_keyboard(answer_id))
-    await refresh_profile_safely(stores, graded.learner_id, reflect)
+    if refresh is None:
+        await refresh_profile_safely(stores, graded.learner_id, reflect)
+    else:
+        try:
+            await refresh(graded.learner_id)
+        except Exception as error:  # the grade is stored and shown: a lost refresh is made up by the next one
+            log.warning("could not queue the profile refresh for learner %s: %s", graded.learner_id, error)
     return True
 
 
