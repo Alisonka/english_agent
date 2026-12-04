@@ -43,7 +43,9 @@ flowchart LR
 - **Pipeline** ([src/english_agent/pipeline.py](src/english_agent/pipeline.py)): walks
   the course one step a day ([progression.py](src/english_agent/progression.py)),
   advancing by step, re-teaching a step whose accuracy stays below 60 % over two days,
-  and sending a topic's cheat sheet when the learner moves on.
+  and sending a topic's cheat sheet when the learner moves on. A day that is not simply the
+  course's next step (a re-teach, anything the Mentor planned) opens with one or two sentences
+  on what today is and why; `/why` repeats them.
 - **Practice** ([src/english_agent/practice.py](src/english_agent/practice.py),
   [src/english_agent/practice_select.py](src/english_agent/practice_select.py),
   [src/english_agent/grader.py](src/english_agent/grader.py)): what a day's practice reviews
@@ -252,6 +254,7 @@ learner keeps their own schedule; `LESSON_SEND_TIME`, `TRANSLATION_SEND_TIME`,
 | `/time 09:00` | When the daily lesson comes, in the learner's time zone |
 | `/translation 18:00` | When the translation task comes (at least `PRACTICE_GAP_MINUTES` after the quiz) |
 | `/timezone Europe/Moscow` | The learner's IANA time zone |
+| `/why` | Why today's lesson is what it is: the reason recorded with the day's plan |
 | `/pause`, `/resume` | Stop and resume lessons and practice |
 | `/status` | The current settings |
 

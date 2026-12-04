@@ -461,6 +461,44 @@ async def test_a_committed_plan_is_what_the_morning_sends(
     assert record is not None and record.state == "committed"  # the morning did not replace it
 
 
+async def test_the_mentors_reason_opens_the_step_and_the_policys_ordinary_day_has_none(
+    run_tick: Tick, generated: list[str], fake_telegram: None, sent: Sent
+) -> None:
+    stores, learners, _ = fake_stores()
+    planned, ordinary = started(learners, "42"), started(learners, "43")
+    agent_plan = DayPlan(
+        learner_id=planned.id,
+        plan_date=START,
+        day_type="new_topic",
+        step=StepChoice(topic_id="there_is_are", step_index=1),
+        explanation_ru="Вчера всё получилось, поэтому сегодня новая тема.",
+        source="agent",
+        created_at=msk(8),
+    )
+    await stores.plans.commit(agent_plan, now=msk(8))
+
+    await run_tick(stores, msk(9, 0))
+
+    texts = {message["chat_id"]: message["text"] for message in sent}
+    assert texts["42"].startswith("🧭 <i>Вчера всё получилось, поэтому сегодня новая тема.</i>\n\n📘")
+    assert texts["43"].startswith("📘")  # "the next step of the course" is what the header already says
+    assert ordinary.id != planned.id
+
+
+def test_the_policy_explains_a_reteach_day() -> None:
+    again = DayPlan(
+        learner_id=1,
+        plan_date=START,
+        day_type="reteach",
+        step=StepChoice(topic_id="there_is_are", step_index=1, variant="alt"),
+        explanation_ru="Ещё раз про «there is», другими словами.",
+        source="fallback",
+        created_at=msk(8),
+    )
+    assert pipeline._says_why(again)
+    assert not pipeline._says_why(again.model_copy(update={"day_type": "continue_topic"}))
+
+
 async def test_a_plan_without_a_step_sends_no_lesson(
     run_tick: Tick, generated: list[str], fake_telegram: None, sent: Sent
 ) -> None:

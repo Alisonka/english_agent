@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, time
+from datetime import UTC, date, datetime, time
 from typing import Any
 
 import pytest
@@ -12,13 +12,15 @@ from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 from conftest import lesson_payload
 from english_agent.bot.app import build_dispatcher
 from english_agent.bot.deps import BotDeps, InProcessJobs
-from english_agent.bot.handlers import DISPUTED, parse_interests
+from english_agent.bot.handlers import DISPUTED, NO_PLAN_YET, parse_interests
 from english_agent.config import Settings
 from english_agent.grading import Grader, grade_answer, refresh_profile_safely
 from english_agent.models.curriculum import load_curriculum
 from english_agent.models.exam import PoolQuestion
 from english_agent.models.lesson import Lesson
+from english_agent.models.plan import DayPlan
 from english_agent.models.practice import QuizQuestion, TranslationGrade
+from english_agent.models.schedule import local_today
 from english_agent.models.storage import LearnerRecord
 from english_agent.paths import available_cefr_levels
 from english_agent.pipeline import resolve_cefr
@@ -458,6 +460,26 @@ async def test_draining_cancels_jobs_that_overrun() -> None:
 
     assert started and jobs.pending == 0
     assert practice.translation_answers[answer.id].status == "pending"  # left for a later retry
+
+
+async def test_why_answers_with_the_reason_of_todays_plan() -> None:
+    bot = Harness()
+    await bot.text("/why")
+    assert bot.telegram.texts[-1] == NO_PLAN_YET
+
+    learner = bot.learners.by_chat["42"]
+    today = local_today(learner.timezone, datetime.now(UTC))
+    plan = DayPlan(
+        learner_id=learner.id,
+        plan_date=today,
+        day_type="review_day",
+        explanation_ru="Накопились повторения: сегодня без новой темы <совсем>.",
+        source="agent",
+        created_at=datetime.now(UTC),
+    )
+    await bot.stores.plans.commit(plan, now=datetime.now(UTC))
+    await bot.text("/why")
+    assert bot.telegram.texts[-1] == "Накопились повторения: сегодня без новой темы &lt;совсем&gt;."
 
 
 async def test_ask_needs_a_question_and_hands_it_to_the_interlocutor() -> None:
