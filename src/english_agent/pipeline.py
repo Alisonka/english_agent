@@ -371,11 +371,15 @@ async def _day_plan(
     """The committed plan for the day; when there is none, the fallback policy's, committed now.
 
     None means the level's course is finished. The morning never calls a model: a plan the Mentor
-    did not make is made by code.
+    did not make is made by code. A plan that moves on yields to a re-teach owed by answers given
+    after it was made.
     """
     record = await runtime.stores.plans.get(learner.id, today)
     if record is not None and record.plan is not None:
-        return record.plan
+        if record.plan.source != "agent" or record.plan.day_type not in ("new_topic", "continue_topic"):
+            return record.plan
+        fresh = await build_fallback_plan(runtime, learner, level, curriculum, progress, accuracy, today, now)
+        return fresh if fresh is not None and fresh.day_type == "reteach" else record.plan
     plan = await build_fallback_plan(runtime, learner, level, curriculum, progress, accuracy, today, now)
     if plan is None:
         return None

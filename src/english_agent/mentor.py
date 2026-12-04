@@ -9,9 +9,11 @@ result naming the broken rule, and the Mentor fixes it.
 
 Limits: `mentor_max_steps` orchestrator steps, `mentor_max_subagents` subagent calls, one budget of
 model calls, cost and time shared with the subagents. Running out, a failed API, or no committed
-plan means the deterministic policy plans the day instead: the learner always gets a lesson, and
-the share of fallback plans is a health metric. In shadow mode the Mentor's plan is kept in the
-session trace beside the fallback plan that actually runs.
+plan leaves the day open: the morning's deterministic policy plans it from the state it finds then,
+so the learner always gets a lesson and evening answers count. The share of such days is a health
+metric. In shadow mode the Mentor's plan is kept in the session trace and the morning's policy runs.
+A session starts only after the learner's lesson of the day before `day` went out, since a plan
+made earlier would be built on a course position that is about to change.
 """
 
 from __future__ import annotations
@@ -42,7 +44,7 @@ from english_agent.models.exercise import ExerciseOrder
 from english_agent.models.mentor import Expectation, HypothesisStatus
 from english_agent.models.plan import DayPlan
 from english_agent.models.storage import LearnerRecord
-from english_agent.pipeline import Runtime, fallback_for_day
+from english_agent.pipeline import Runtime
 from english_agent.policies import PolicyContext, check_plan, dry_run
 from english_agent.progression import topic_progress
 from english_agent.storage import (
@@ -66,7 +68,9 @@ DOSSIER_MIN_ENTRIES = 5
 MAX_FRESH = 40  # evidence rows per fresh_evidence call
 MAX_RESULT_CHARS = 600  # per tool result in the stored trajectory
 
-MentorOutcome = Literal["off", "already_planned", "no_new_evidence", "committed", "shadow", "fallback"]
+MentorOutcome = Literal[
+    "off", "today_not_sent", "already_planned", "no_new_evidence", "committed", "shadow", "fallback"
+]
 
 
 @dataclass(frozen=True)
@@ -91,10 +95,15 @@ async def run_mentor_session(
     composer_llms: tuple[ChatLLM, ChatLLM] | None = None,  # (writer, Critic) for order_exercises
     trigger: str = "evening",
 ) -> MentorOutcome:
-    """Plan `day` for the learner; every path ends with a committed plan unless the course is over."""
+    """Plan `day` for the learner; any outcome but "committed" leaves the day to the morning's policy."""
     settings = runtime.settings
     if settings.mentor_mode == "off":
         return "off"
+    before = day - timedelta(days=1)
+    state = (await runtime.stores.lessons.states([(learner.id, before)])).get((learner.id, before))
+    if state is None or state.status != "sent":
+        MENTOR_SESSIONS.labels("today_not_sent").inc()
+        return "today_not_sent"
     if not await repos.plans.start(learner.id, day):
         return "already_planned"
     with get_tracer().start_as_current_span("mentor.session") as span:
@@ -105,9 +114,8 @@ async def run_mentor_session(
         yesterday = await runtime.stores.plans.get(learner.id, day - timedelta(days=1))
         since = yesterday.committed_at if yesterday is not None and yesterday.committed_at else now - QUIET_SINCE
         fresh = await repos.evidence.since(learner.id, since)
-        fallback = await fallback_for_day(runtime, learner, day, now)
         if not fresh:
-            return await _finish(runtime, fallback, None, "no_new_evidence", now)
+            return await _finish(repos, learner.id, day, None, "no_new_evidence")
 
         budget = Budget(
             settings.mentor_max_calls,
@@ -132,24 +140,25 @@ async def run_mentor_session(
         span.set_attribute("mentor.steps", session.steps)
         span.set_attribute("mentor.cost_usd", budget.cost_usd)
         if plan is None:
-            return await _finish(runtime, fallback, session.trajectory, "fallback", now)
+            return await _finish(repos, learner.id, day, session.trajectory, "fallback")
         if settings.mentor_mode == "shadow":
             shadow = [*session.trajectory, {"shadow_plan": plan.model_dump(mode="json")}]
-            return await _finish(runtime, fallback, shadow, "shadow", now)
+            return await _finish(repos, learner.id, day, shadow, "shadow")
         await runtime.stores.plans.commit(plan, trajectory=session.trajectory, now=now)
         MENTOR_SESSIONS.labels("committed").inc()
         return "committed"
 
 
 async def _finish(
-    runtime: Runtime,
-    fallback: DayPlan | None,
+    repos: MentorRepos,
+    learner_id: int,
+    day: date,
     trajectory: list[dict[str, Any]] | None,
     outcome: MentorOutcome,
-    now: datetime,
 ) -> MentorOutcome:
-    if fallback is not None:
-        await runtime.stores.plans.commit(fallback, trajectory=trajectory, now=now)
+    """End a session without a plan: its trace is kept, and the morning's policy plans the day."""
+    if trajectory is not None:
+        await repos.plans.record_trajectory(learner_id, day, trajectory)
     MENTOR_SESSIONS.labels(outcome).inc()
     return outcome
 
