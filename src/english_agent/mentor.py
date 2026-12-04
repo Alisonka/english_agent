@@ -11,7 +11,8 @@ Limits: `mentor_max_steps` orchestrator steps, `mentor_max_subagents` subagent c
 model calls, cost and time shared with the subagents. Running out, a failed API, or no committed
 plan leaves the day open: the morning's deterministic policy plans it from the state it finds then,
 so the learner always gets a lesson and evening answers count. The share of such days is a health
-metric. In shadow mode the Mentor's plan is kept in the session trace and the morning's policy runs.
+metric. In shadow mode the Mentor's plan is kept in the session trace and the morning's policy runs;
+its write tools validate their input and answer `simulated`, so a shadow session changes nothing else.
 A session starts only after the learner's lesson of the day before `day` went out, since a plan
 made earlier would be built on a course position that is about to change.
 """
@@ -183,6 +184,16 @@ class _Session:
         self.steps = 0
         self._diagnostician: ChatLLM | None = None
         self.composer: tuple[ChatLLM, ChatLLM] | None = None
+
+    @property
+    def shadow(self) -> bool:
+        return self.runtime.settings.mentor_mode == "shadow"
+
+    async def _require_evidence(self, evidence_ids: list[int]) -> None:
+        """The citation check of the memory writes, for a shadow session that does not write."""
+        invalid = await self.repos.evidence.invalid_citations(self.learner.id, evidence_ids)
+        if invalid:
+            raise ToolError(f"cited evidence does not exist or is not this learner's: {invalid}")
 
     # -- the loop --------------------------------------------------------------------
 
@@ -398,6 +409,8 @@ class _Session:
         unknown = [topic for topic in brief.topic_ids if topic not in all_topics()]
         if unknown:
             raise ToolError(f"unknown topics: {unknown}")
+        if self.shadow:
+            return {"simulated": True, "topic_id": brief.topic_id, "status": "ordered", "steps": brief.steps}
         order = await self.runtime.stores.orders.order(brief, self.learner.cefr)
         return {"order_id": order.id, "topic_id": order.topic_id, "status": order.status, "steps": brief.steps}
 
@@ -414,6 +427,8 @@ class _Session:
         item = await self.runtime.stores.items.get_by_key(order.item_key)
         if item is None:
             raise ToolError(f"unknown item_key {order.item_key!r}")
+        if self.shadow:
+            return {"simulated": True, "question_keys": [], "kept": 0, "asked": order.count}
         writer, critic = self.composer
 
         async def run() -> dict[str, Any]:
@@ -436,6 +451,9 @@ class _Session:
     async def _journal(self, arguments: dict[str, Any]) -> dict[str, Any]:
         try:
             expectation = Expectation.model_validate(arguments["expectation"]) if arguments.get("expectation") else None
+            if self.shadow:
+                await self._require_evidence([int(i) for i in arguments.get("evidence_ids") or []])
+                return {"simulated": True, "entry_id": 0}
             entry = await self.repos.memory.add_entry(
                 self.learner.id,
                 decision=str(arguments.get("decision", ""))[:300],
@@ -449,6 +467,9 @@ class _Session:
 
     async def _hypothesis(self, arguments: dict[str, Any]) -> dict[str, Any]:
         evidence = [int(i) for i in arguments.get("evidence_ids") or []]
+        if self.shadow:
+            await self._require_evidence(evidence)
+            return {"simulated": True, "hypothesis_id": arguments.get("hypothesis_id", 0)}
         try:
             if arguments.get("action") == "open":
                 opened = await self.repos.memory.open_hypothesis(
@@ -488,6 +509,8 @@ class _Session:
 
     async def maybe_fold_dossier(self, llm: ChatLLM) -> None:
         """Once a week, fold the journal into the dossier (one model call, on the session's budget)."""
+        if self.shadow:
+            return
         memory, learner = self.repos.memory, self.learner
         previous = await memory.latest_dossier(learner.id)
         if previous is not None and self.now - previous.created_at < DOSSIER_EVERY:
