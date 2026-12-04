@@ -278,9 +278,6 @@ class _Session:
                 return await self._skill_map([str(topic) for topic in arguments.get("topic_ids") or []])
             case "fresh_evidence":
                 return await self._fresh(arguments.get("topic_id"))
-            case "due_reviews":
-                due = await self.runtime.stores.cards.due(self.learner.id, self.now)
-                return {"due": len(due)}
             case "content_status":
                 return await self._content_status(str(arguments.get("topic_id", "")))
             case "dry_run_plan":
@@ -619,7 +616,6 @@ def _tools() -> list[dict[str, Any]]:
             {"topic_id": topic},
             [],
         ),
-        tool("due_reviews", "How many reviews are due, counted by code.", {}, []),
         tool(
             "content_status",
             "Whether a topic's content is ready, failed or missing.",

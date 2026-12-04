@@ -139,8 +139,6 @@ class _OfflineSession:
                 return self._snapshot()
             case "fresh_evidence":
                 return self.view.evidence()
-            case "due_reviews":
-                return {"due": 0}
             case "skill_map":
                 known = self._known()
                 topics = [str(topic) for topic in arguments.get("topic_ids") or []][:10]
