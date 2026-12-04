@@ -21,6 +21,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from aiohttp import web
 from redis.asyncio import Redis
 
+from english_agent.alerts import Alerter
 from english_agent.arbiter import make_arbiter
 from english_agent.bot.app import ALLOWED_UPDATES, build_dispatcher
 from english_agent.bot.deps import BotDeps, InProcessJobs, JobDispatcher
@@ -39,6 +40,7 @@ from english_agent.storage.repositories import Stores, sql_stores
 from english_agent.telegram.sender import Sender, make_bot
 from english_agent.telegram.throttle import RateLimiter, RedisRateLimiter
 from english_agent.tracing import configure_tracing, instrument_engine
+from english_agent.watchdog import RedisTickClock, watch_ticks
 
 log = logging.getLogger(__name__)
 
@@ -126,6 +128,11 @@ async def serve(settings: Settings) -> int:
         dispatcher = build_dispatcher(BotDeps(settings, stores, sender, jobs, available_cefr_levels()))
         heartbeat = asyncio.create_task(beat(), name="heartbeat")
         stack.callback(heartbeat.cancel)
+        if redis is not None:  # without Redis there is no queue and no scheduler to watch
+            watchdog = asyncio.create_task(
+                watch_ticks(RedisTickClock(redis), Alerter(sender, settings.admin_chat_id)), name="tick-watchdog"
+            )
+            stack.callback(watchdog.cancel)
 
         if settings.telegram_webhook_url:
             await _serve_webhook(settings, dispatcher, bot)

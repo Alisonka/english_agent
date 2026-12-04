@@ -91,6 +91,8 @@ async def schedule_tick(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> None:
     closed = await runtime.stores.lessons.close_past((now - timedelta(days=2)).date())
     if sent or closed or plan.abandoned_gradings:
         log.info("tick: %d job(s) enqueued, %d past day(s) closed", sent, closed)
+    if deps.ticks is not None:
+        await deps.ticks.mark(now.timestamp())
 
 
 @broker.task(task_name="deliver_lesson")

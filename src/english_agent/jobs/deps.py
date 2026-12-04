@@ -26,6 +26,7 @@ from english_agent.storage.repositories import EvidenceRepo, KnowledgeRepo, Ment
 from english_agent.telegram.sender import Sender, make_bot
 from english_agent.telegram.throttle import RedisRateLimiter
 from english_agent.tracing import instrument_engine
+from english_agent.watchdog import RedisTickClock, TickClock
 
 
 @dataclass
@@ -36,6 +37,7 @@ class WorkerDeps:
     reflect: Reflector | None = None  # None: the Reflector is off
     arbiter: Grader | None = None  # None: disputes are only marked
     mentor: MentorRepos | None = None  # the Mentor's repositories, over the same pool as the stores
+    ticks: TickClock | None = None  # where a finished tick is recorded for the watchdog
     _stack: AsyncExitStack = field(default_factory=AsyncExitStack)
 
     async def close(self) -> None:
@@ -85,6 +87,7 @@ async def open_worker_deps(settings: Settings) -> WorkerDeps:
                 evidence=EvidenceRepo(sessions),
                 plans=PlanRepo(sessions),
             ),
+            ticks=RedisTickClock(redis),
             _stack=stack,
         )
     except BaseException:
