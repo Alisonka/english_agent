@@ -12,7 +12,7 @@ from taskiq import TaskiqMessage, TaskiqResult
 from english_agent.alerts import Alerter
 from english_agent.jobs.middleware import JobMiddleware
 from english_agent.llm import LLMRejected, LLMUnavailable
-from english_agent.metrics import JOBS, TELEGRAM_REQUESTS
+from english_agent.metrics import JOB_WAIT_SECONDS, JOBS, LESSONS_FAILED, TELEGRAM_REQUESTS
 from english_agent.telegram.sender import Sender, TelegramForbiddenError
 from telegram_fake import FakeTelegram, blocked_by, fake_bot
 
@@ -92,3 +92,41 @@ async def test_a_job_failing_for_a_reason_retrying_cannot_fix_alerts_at_once() -
     await job.on_error(failed, result, LLMRejected("400"))
     job.post_execute(failed, result)
     assert alerts.raised == ["job grade_translation failed"]
+
+
+def waited(queue: str) -> tuple[float, float]:
+    """How many grade_translation jobs of `queue` had their wait measured, and the seconds in all."""
+    samples = {
+        sample.name: sample.value
+        for metric in JOB_WAIT_SECONDS.collect()
+        for sample in metric.samples
+        if sample.labels.get("task") == "grade_translation" and sample.labels.get("queue") == queue
+    }
+    return samples.get("english_agent_job_wait_seconds_count", 0.0), samples.get(
+        "english_agent_job_wait_seconds_sum", 0.0
+    )
+
+
+def test_the_wait_for_a_worker_is_measured_from_the_enqueue(monkeypatch: pytest.MonkeyPatch) -> None:
+    job = middleware(Alerts())
+    count, total = waited("english_agent:interactive")
+
+    monkeypatch.setattr("english_agent.jobs.middleware.time.time", lambda: 1000.0)
+    queued = job.pre_send(message(queue_name="english_agent:interactive"))
+    monkeypatch.setattr("english_agent.jobs.middleware.time.time", lambda: 1042.5)
+    job.post_execute(job.pre_execute(queued), TaskiqResult(is_err=False, return_value=None, execution_time=0.1))
+
+    assert waited("english_agent:interactive") == (count + 1, pytest.approx(total + 42.5))
+
+
+def test_a_job_enqueued_by_an_older_version_has_no_wait_to_measure() -> None:
+    job = middleware(Alerts())
+    count, _ = waited("")
+    job.post_execute(job.pre_execute(message()), TaskiqResult(is_err=False, return_value=None, execution_time=0.1))
+    assert waited("")[0] == count
+
+
+def test_the_series_the_lost_day_alert_reads_exists_before_the_first_failure() -> None:
+    # `increase()` cannot see a series that is born at 1.
+    samples = {sample.labels.get("final") for metric in LESSONS_FAILED.collect() for sample in metric.samples}
+    assert "true" in samples

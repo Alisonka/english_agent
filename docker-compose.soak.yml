@@ -57,6 +57,8 @@ services:
     environment: *soak-env
   migrate:
     environment: *soak-env
+  alertmanager: # with --profile observability: no real token, and no chat to alert
+    environment: *soak-env
 
   soak:
     image: english-agent:latest

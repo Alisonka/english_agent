@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from opentelemetry import trace
@@ -50,6 +51,18 @@ _TELEGRAM_TOKEN = re.compile(r"/bot[^/]+/")
 def get_tracer() -> trace.Tracer:
     """The project tracer. No-op until `configure_tracing` installs a provider."""
     return trace.get_tracer(TRACER_NAME)
+
+
+def mark_learner(learner_id: int, day: date | None = None) -> None:
+    """Name the learner, and their study day, on the current trace.
+
+    `user.id` and `session.id` are the attributes trace backends group by (Langfuse shows them as
+    the user and the session). The id is the learner's row id: a pseudonym, never the chat or a name.
+    """
+    span = trace.get_current_span()
+    span.set_attribute("user.id", str(learner_id))
+    if day is not None:
+        span.set_attribute("session.id", f"{learner_id}:{day.isoformat()}")
 
 
 def record_model_output(span: Span, content: str | None, tool_calls: list[dict[str, Any]]) -> None:

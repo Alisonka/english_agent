@@ -26,6 +26,7 @@ from english_agent.reflector import Reflector
 from english_agent.storage.repositories import Stores
 from english_agent.telegram.render import render_grade
 from english_agent.telegram.sender import Sender, TelegramError
+from english_agent.tracing import mark_learner
 
 GRADING = "⏳ Проверяю…"
 GRADE_FAILED = "Не получилось проверить перевод. Пришли ответ ещё раз чуть позже."
@@ -82,6 +83,7 @@ async def grade_answer(
     if task is None:  # graded already (a redelivered job), or failed and waiting for a new answer
         return False
     chat_id, message_id = task.telegram_chat_id, task.answer.progress_message_id
+    mark_learner(task.answer.learner_id)
     latest = await stores.profiles.latest(task.answer.learner_id)
     grading_input = task.input.model_copy(
         update={"learner": current_reflection(latest.profile if latest is not None else None, now)}

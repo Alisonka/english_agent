@@ -1,5 +1,6 @@
 """One middleware for every job: a trace span (continuing the enqueuer's trace), log fields,
-metrics, and an alert when a job fails for good (no retry left, or not retryable)."""
+metrics (how long it waited for a worker, how long it ran, how it ended), and an alert when a job
+fails for good (no retry left, or not retryable)."""
 
 from __future__ import annotations
 
@@ -14,10 +15,11 @@ from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from taskiq import TaskiqMessage, TaskiqMiddleware, TaskiqResult
 
 from english_agent.logs import pop, push
-from english_agent.metrics import JOB_SECONDS, JOBS
+from english_agent.metrics import JOB_SECONDS, JOB_WAIT_SECONDS, JOBS
 from english_agent.tracing import get_tracer
 
 _TRACE_LABEL = "otel"  # W3C trace context of the code that enqueued the job
+_ENQUEUED_LABEL = "enqueued_at"  # wall-clock time of the enqueue; every process shares the host's clock
 
 
 class JobMiddleware(TaskiqMiddleware):
@@ -27,6 +29,7 @@ class JobMiddleware(TaskiqMiddleware):
         self._running: dict[str, tuple[Span, Token[Context], Token[dict[str, Any] | None], float]] = {}
 
     def pre_send(self, message: TaskiqMessage) -> TaskiqMessage:
+        message.labels[_ENQUEUED_LABEL] = time.time()
         carrier: dict[str, str] = {}
         propagate.inject(carrier)
         if carrier:
@@ -34,6 +37,10 @@ class JobMiddleware(TaskiqMiddleware):
         return message
 
     def pre_execute(self, message: TaskiqMessage) -> TaskiqMessage:
+        enqueued = message.labels.get(_ENQUEUED_LABEL)
+        if isinstance(enqueued, int | float):
+            queue = str(message.labels.get("queue_name", ""))
+            JOB_WAIT_SECONDS.labels(message.task_name, queue).observe(max(0.0, time.time() - enqueued))
         carrier = message.labels.get(_TRACE_LABEL)
         parent = propagate.extract(carrier) if isinstance(carrier, dict) else None
         span = get_tracer().start_span(f"job.{message.task_name}", context=parent, kind=SpanKind.CONSUMER)

@@ -122,9 +122,21 @@ open http://localhost:16686
 docker compose down
 ```
 
-On the server the `app` service already exports to the `jaeger` service of the
-same compose stack. To use a hosted OTLP backend such as Grafana Cloud instead,
-only the endpoint changes, not the code.
+On the server every service already exports to the `jaeger` service of the same
+compose stack (it keeps the last `JAEGER_MAX_TRACES` traces in memory, 50 000 by
+default). To send traces to another OTLP/HTTP backend instead, set `TRACES_ENDPOINT`
+and `TRACES_HEADERS` in `.env`; the code does not change. For
+[Langfuse](https://langfuse.com/integrations/native/opentelemetry), which reads the
+`gen_ai.*` attributes of `llm.chat` as model calls with tokens and cost:
+
+```bash
+TRACES_ENDPOINT=https://cloud.langfuse.com/api/public/otel
+TRACES_HEADERS=Authorization=Basic <base64 of public-key:secret-key>
+```
+
+A job that works for one learner names them on its trace as `user.id` (the learner's
+row id: a pseudonym, never the chat id) and their study day as `session.id`, the two
+attributes trace backends group by.
 
 ## Requirements
 
@@ -189,7 +201,10 @@ Configuration is read from environment variables or a local `.env` file (see
 | `RESEARCH_MAX_FETCHES_PER_SITE` | no | `2` | Max page fetches per site |
 | `RESEARCH_PAGE_CHAR_LIMIT` | no | `40000` | Max chars read per page |
 | `SITEMAP_TTL_DAYS` | no | `7` | Days a cached sitemap stays fresh |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | no | – | OTLP/HTTP endpoint for traces (e.g. `http://localhost:4318`); unset disables tracing |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | no | – | OTLP/HTTP endpoint for traces (e.g. `http://localhost:4318`); unset disables tracing. Compose sets it for its services |
+| `TRACES_ENDPOINT` / `TRACES_HEADERS` | for compose | the stack's Jaeger / – | Another OTLP/HTTP backend for the compose services' traces, and its auth headers (see Tracing) |
+| `JAEGER_MAX_TRACES` | for compose | `50000` | Traces the compose `jaeger` service keeps in memory |
+| `GRAFANA_PASSWORD` | for compose | `admin` | Grafana's admin password in the `observability` profile (the default must be changed at the first login) |
 | `HTTP_TIMEOUT_SECONDS` | no | `20` | Timeout of research and Telegram HTTP requests |
 | `HTTP_USER_AGENT` | no | `english-agent/0.1` | User-Agent of research page fetches |
 | `CACHE_DIR` | no | `.cache` | Where sitemaps are cached on disk |
@@ -290,7 +305,11 @@ Everything runs on the server (`ssh vpn`) as one docker compose stack, see
   `schedule_tick`, which works out from PostgreSQL what is due and enqueues it;
   every six hours `prewarm_content` writes the next lesson of every active learner
   ahead of time;
-- `jaeger` — traces from the bot and the workers.
+- `jaeger` — traces from the bot and the workers;
+- `prometheus`, `alertmanager`, `grafana` — the `observability` profile, started with
+  `docker compose --profile observability up -d`: metrics of the bot and every worker, the
+  alert rules of [deploy/prometheus/alerts.yml](deploy/prometheus/alerts.yml) delivered to
+  `ADMIN_CHAT_ID`, and the "English Agent" dashboard (see Operations).
 
 Each finished tick is recorded in Redis. The bot alerts `ADMIN_CHAT_ID` when none finished for five
 minutes, so a dead scheduler or worker does not stop lessons silently.
@@ -352,10 +371,13 @@ enqueued it, with the database queries, Redis calls, Claude calls (`llm.chat`, t
 and estimated cost) and Telegram requests (bot token redacted) inside.
 
 **Metrics.** The bot and each worker serve Prometheus metrics on port 9100 of the
-compose network (`bot:9100`, `worker:9100`, `worker-delivery:9100`, `worker-interactive:9100`); what to watch:
+compose network (`bot:9100`, `worker:9100`, `worker-delivery:9100`, `worker-interactive:9100`). The
+`observability` profile scrapes them and Grafana shows them on the "English Agent" dashboard
+([deploy/grafana/dashboards/english-agent.json](deploy/grafana/dashboards/english-agent.json)); what to watch:
 
 | Metric | Watch for |
 | --- | --- |
+| `english_agent_job_wait_seconds{queue}` | how long jobs wait for a worker: seconds on the interactive stream, minutes at most on delivery |
 | `english_agent_jobs_total{outcome="error"}` | a rising rate: jobs failing |
 | `english_agent_job_duration_seconds{task="deliver_lesson"}` | lessons taking minutes: content not prewarmed, Claude slow |
 | `english_agent_lessons_sent_total`, `english_agent_lessons_failed_total` | sent per day vs. learners due |
@@ -368,6 +390,31 @@ compose network (`bot:9100`, `worker:9100`, `worker-delivery:9100`, `worker-inte
 **Alerts.** With `ADMIN_CHAT_ID` set, the workers send a message there when a job fails
 for good (no retry left, or a failure retrying cannot fix) and when a lesson could not
 be written; the same kind of alert at most once per ten minutes per worker.
+
+Those are sent by the application itself. The `observability` profile adds the alerts that must
+arrive even when it cannot send any: Prometheus evaluates
+[deploy/prometheus/alerts.yml](deploy/prometheus/alerts.yml) and Alertmanager delivers to the same
+chat (with the bot's token; without `ADMIN_CHAT_ID` the alerts are only shown in Prometheus):
+
+| Alert | Fires when |
+| --- | --- |
+| `ProcessDown` | the bot or a worker has not answered `/metrics` for 5 minutes, or has no replica left |
+| `SchedulerStalled` | no `schedule_tick` finished for 10 minutes |
+| `InteractiveJobsWaiting` | gradings, tutor answers or the tick wait more than 30 s for a worker (p95) |
+| `DeliveryBacklog` | lessons and practice wait more than 30 minutes for a worker (p95) |
+| `JobsFailing`, `LessonsNotWritten` | a job failed more than 5 times in 15 minutes; a learner lost a day to an unwritten topic |
+| `ClaudeErrors`, `ClaudeSpendHigh` | more than 20 failed calls in 15 minutes; more than $150 in 24 hours (set it to your scale) |
+| `TelegramFloodControl` | more than 2 minutes waited on Telegram's 429 in 10 minutes |
+| `MentorMostlyFallingBack` | more than 30 % of the Mentor's sessions ended without a plan |
+
+```bash
+docker compose --profile observability up -d
+ssh -N -L 3000:localhost:3000 -L 9090:localhost:9090 vpn    # Grafana (admin / GRAFANA_PASSWORD) and Prometheus
+# after editing the rules: check them and their unit tests, then reload
+docker run --rm -v "$PWD/deploy/prometheus:/rules:ro" --entrypoint promtool prom/prometheus:v3.5.0 \
+    test rules /rules/alerts_test.yml
+docker compose --profile observability restart prometheus
+```
 
 **Common tasks.**
 
