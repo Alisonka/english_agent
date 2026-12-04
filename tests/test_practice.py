@@ -9,13 +9,22 @@ import pytest
 from aiogram.methods import SendMessage, SendPoll
 
 from english_agent.config import Settings
+from english_agent.jobs.planner import plan_tick
 from english_agent.models.exercise import BankExercise
 from english_agent.models.lesson import Lesson
 from english_agent.models.plan import DayPlan, PracticeDirective
 from english_agent.models.practice import QuizQuestion
-from english_agent.models.storage import LearnerRecord, LessonRecord, PracticeBlock, PracticeDeliveryRecord
-from english_agent.practice import deliver_due_practice, due_practice, shuffle_options
+from english_agent.models.storage import (
+    LearnerRecord,
+    LessonRecord,
+    PracticeBlock,
+    PracticeDeliveryRecord,
+    PracticeKind,
+)
+from english_agent.pipeline import Runtime
+from english_agent.practice import deliver_practice_to, due_practice, shuffle_options
 from english_agent.storage import Stores
+from english_agent.telegram.sender import Sender
 from fakes import fake_items, fake_practice, fake_stores
 from telegram_fake import FakeTelegram, blocked_by, fake_sender
 
@@ -136,6 +145,20 @@ def test_shuffle_keeps_the_correct_answer(lesson: Lesson) -> None:
 
 
 # --- sending --------------------------------------------------------------------
+
+
+async def deliver_due_practice(
+    sender: Sender, settings: Settings, stores: Stores, now: datetime, *, rng: random.Random | None = None
+) -> list[tuple[str, PracticeKind]]:
+    """One scheduler tick: every learner it finds due gets what their `deliver_practice` job runs."""
+    sent: list[tuple[str, PracticeKind]] = []
+    for learner_id, day in (await plan_tick(Runtime(settings, stores, sender), now)).practice:
+        learner = await stores.learners.get_by_id(learner_id)
+        assert learner is not None
+        kind = await deliver_practice_to(sender, settings, stores, learner, day, now, rng)
+        if kind is not None:
+            sent.append((learner.telegram_chat_id, kind))
+    return sent
 
 
 @pytest.fixture

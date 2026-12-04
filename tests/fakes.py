@@ -246,10 +246,6 @@ class FakeLessons:
             message_ids=[],
         )
 
-    async def list_sent(self) -> list[LessonRecord]:
-        sent = (record for record in self.rows.values() if record.status == "sent")
-        return sorted(sent, key=lambda record: (record.lesson_date, record.id))
-
     async def statuses(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonStatus]:
         return {key: self.rows[key].status for key in keys if key in self.rows}
 

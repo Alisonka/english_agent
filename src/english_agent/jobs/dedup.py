@@ -34,7 +34,7 @@ class RedisDeduper:
 
 
 class LocalDeduper:
-    """The same rules in memory, for one process (tests, a bot without Redis)."""
+    """The same rules in memory, for one process (tests)."""
 
     def __init__(self) -> None:
         self._until: dict[str, float] = {}

@@ -1,8 +1,9 @@
-"""Topic -> research -> lesson -> Telegram. The one place that wires the steps together.
+"""The day's plan -> the topic's content -> Telegram. The one place that wires the steps together.
 
-The server calls `run_lesson_tick` every minute: every learner whose local send time has come
-gets the next topic of their level they have not had yet, written once per topic and level
-(see `ensure_content`) and shared by everyone who reaches it. From the command line:
+On the server the `deliver_lesson` job calls `run_lesson_for_learner` for every learner whose
+local send time has come: the day's plan is executed (the Mentor's, else the deterministic
+policy's), and a step's topic is written once per topic and level (see `ensure_content`) and
+shared by everyone who reaches it. From the command line:
 
 uv run python -m english_agent.pipeline                                 # TELEGRAM_CHAT_ID's next lesson, send
 uv run python -m english_agent.pipeline --topic there_is_are            # a specific topic, send
@@ -44,7 +45,6 @@ from english_agent.models.curriculum import Curriculum, CurriculumTopic, all_top
 from english_agent.models.plan import DayPlan, StepChoice
 from english_agent.models.schedule import local_now
 from english_agent.models.storage import ErrorRecord, ItemAccuracy, LearnerRecord, LessonContentRecord
-from english_agent.planning import lesson_due
 from english_agent.policies import quiz_size_for
 from english_agent.practice import deliver_review_day
 from english_agent.profile import current_reflection, weak_points_for_topic
@@ -62,8 +62,6 @@ LESSON_FAILED = "Урок «{title}» сегодня не получился. П
 
 # Exit codes of one lesson run.
 OK, FAILED, USAGE, RETRY_LATER = 0, 1, 2, 75  # 75: EX_TEMPFAIL, the content is being written elsewhere
-
-_CONCURRENT_LESSONS = 16  # learners served at once by one tick; Claude and Telegram have their own limits
 
 log = logging.getLogger(__name__)
 
@@ -100,50 +98,12 @@ def topic_for_day(curriculum: Curriculum, day: int) -> CurriculumTopic | None:
     return topics[day] if day < len(topics) else None
 
 
-def next_topic(curriculum: Curriculum, sent_topic_ids: set[str]) -> CurriculumTopic | None:
-    """The first topic, by order, the learner has not had yet; None once every topic is done.
-
-    A failed or skipped day therefore never loses a topic, and a pause just resumes where it was.
-    """
-    ordered = sorted(curriculum.topics, key=lambda topic: topic.order)
-    return next((topic for topic in ordered if topic.id not in sent_topic_ids), None)
-
-
 async def notify(sender: Sender, chat_id: str, text: str) -> None:
     """Send a short plain-text notice to the chat; a delivery failure is only logged."""
     try:
         await sender.send_text(chat_id, html.escape(text, quote=False))
     except TelegramError as error:
         log.warning("telegram error: %s", error)
-
-
-async def run_lesson_tick(runtime: Runtime, now: datetime) -> int:
-    """Run, in this process, the lesson of every learner it is due for at `now` (local runs and tests).
-
-    The server does the same through the job queue: the scheduler enqueues one `deliver_lesson`
-    job per due learner. Returns how many runs ended without error.
-    """
-    stores = runtime.stores
-    learners = await stores.learners.list_active()
-    days = {learner.id: local_now(learner.timezone, now).date() for learner in learners}
-    states = await stores.lessons.states([(learner.id, days[learner.id]) for learner in learners])
-    due = [
-        learner
-        for learner in learners
-        if lesson_due(learner, states.get((learner.id, days[learner.id])), now, runtime.settings)
-    ]
-    gate = asyncio.Semaphore(_CONCURRENT_LESSONS)
-
-    async def one(learner: LearnerRecord) -> bool:
-        async with gate:
-            with bind(chat_id=learner.telegram_chat_id):
-                try:
-                    return await run_lesson_for_learner(runtime, learner, days[learner.id], now=now) == OK
-                except Exception:  # one learner's failure must not stop the others
-                    log.exception("lesson run failed")
-                    return False
-
-    return sum(await asyncio.gather(*(one(learner) for learner in due)))
 
 
 async def ensure_content(

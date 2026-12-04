@@ -1,10 +1,9 @@
 """Practice after the daily lesson: the quiz an hour later, the translation task in the evening.
 
-`run_practice_tick` runs every few minutes in the server app's scheduler and sends whatever is
-due to every learner, on the learner's own schedule. All state lives in `practice_deliveries`: a
-block is claimed in the database before it is sent, so a restart or an overlapping tick never
-sends it twice. A block that failed half-way stays claimed and is not retried (a duplicate quiz
-is worse than a missing one). One learner's failure (a blocked bot, say) never stops the others.
+The `deliver_practice` job sends one learner the block that is due, on the learner's own
+schedule. All state lives in `practice_deliveries`: a block is claimed in the database before it
+is sent, so a restart or a job run twice never sends it twice. A block that failed half-way stays
+claimed and is not retried (a duplicate quiz is worse than a missing one).
 
 What a block asks besides today's step is the Planner's choice (`planner.py`) from the learner's
 own cards: due reviews, weak items, what went wrong in the morning's quiz; questions asked in the
@@ -13,7 +12,6 @@ last `ASKED_WINDOW` are avoided while a bank has others.
 
 from __future__ import annotations
 
-import asyncio
 import html
 import logging
 import random
@@ -39,7 +37,6 @@ from english_agent.models.storage import (
     PracticeKind,
 )
 from english_agent.planner import Candidate, Pick, plan_quiz, plan_translation
-from english_agent.planning import practice_due
 from english_agent.practice_select import (
     TODAY_QUESTIONS,
     StepBank,
@@ -58,7 +55,6 @@ from english_agent.tracing import get_tracer
 from english_agent.versions import SCHEMA_VERSIONS, build_provenance
 
 TRANSLATION_PLACEHOLDER = "1. … 2. … 3. …"
-_CONCURRENT_LEARNERS = 16  # sends are rate-limited anyway; this bounds open DB transactions
 ASKED_WINDOW = timedelta(days=60)  # questions asked within this long are kept for later days
 _EXTRA_LOOKUPS = 5  # past its slots, how many more planned items to try when one has no bank
 
@@ -435,36 +431,3 @@ async def deliver_practice_to(
         if kind is not None:
             log.info("practice sent: %s", kind)
         return kind
-
-
-async def deliver_due_practice(
-    sender: Sender,
-    settings: Settings,
-    stores: Stores,
-    now: datetime,
-    *,
-    rng: random.Random | None = None,
-) -> list[tuple[str, PracticeKind]]:
-    """Send, in this process, every learner the practice block due at `now` (local runs and tests).
-
-    The server does the same through the job queue: the scheduler enqueues one `deliver_practice`
-    job per learner `planning.practice_due` lets through. Returns (chat id, kind) of each block sent.
-    """
-    learners = await stores.learners.list_active()
-    today = {learner.id: local_now(learner.timezone, now).date() for learner in learners}
-    states = await stores.lessons.states([(learner.id, today[learner.id]) for learner in learners])
-    claimed = await stores.practice.delivered_kinds([state.lesson_id for state in states.values()])
-    due = []
-    for learner in learners:
-        state = states.get((learner.id, today[learner.id]))
-        kinds = claimed.get(state.lesson_id, set()) if state is not None else set()
-        if practice_due(learner, state, kinds, now, settings):
-            due.append(learner)
-    gate = asyncio.Semaphore(_CONCURRENT_LEARNERS)
-
-    async def one(learner: LearnerRecord) -> PracticeKind | None:
-        async with gate:
-            return await deliver_practice_to(sender, settings, stores, learner, today[learner.id], now, rng)
-
-    kinds_sent = await asyncio.gather(*(one(learner) for learner in due))
-    return [(learner.telegram_chat_id, kind) for learner, kind in zip(due, kinds_sent, strict=True) if kind is not None]

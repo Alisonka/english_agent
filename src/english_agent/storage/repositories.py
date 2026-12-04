@@ -177,8 +177,6 @@ class LessonStore(Protocol):
         self, learner_id: int, day: date, *, day_type: str, cefr: Cefr, curriculum_version: int | None
     ) -> LessonRecord: ...
 
-    async def list_sent(self) -> list[LessonRecord]: ...
-
     async def statuses(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonStatus]: ...
 
     async def sent_topic_ids(self, learner_id: int, cefr: Cefr) -> set[str]: ...
@@ -967,14 +965,6 @@ class LessonRepo:
             telegram_message_ids=[],
             sent_at=None,
         )
-
-    async def list_sent(self) -> list[LessonRecord]:
-        """Every sent lesson, oldest first. For maintenance commands: one lesson a day, so no paging."""
-        async with session_scope(self._sessions) as session:
-            rows = await session.scalars(
-                select(LessonRow).where(LessonRow.status == "sent").order_by(LessonRow.lesson_date, LessonRow.id)
-            )
-            return [LessonRecord.model_validate(row) for row in rows]
 
     async def statuses(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonStatus]:
         """The status of each (learner id, day) that has a row; one query, no payloads."""
@@ -2347,86 +2337,6 @@ async def _observations(
             correct = bool(payload.get("is_correct"))
         observations.append(Observation(correct=correct, error_type=error_type or payload.get("error_type")))
     return observations
-
-
-class MaintenanceRepo:
-    """One-off repairs run from `python -m english_agent.storage`; every method is safe to rerun."""
-
-    def __init__(self, sessions: SessionFactory, scheduler: ReviewScheduler) -> None:
-        self._sessions = sessions
-        self._scheduler = scheduler
-
-    async def link_polls_to_items(self) -> int:
-        """Point polls sent before items existed at their lesson's core item; returns how many were linked."""
-        statement = (
-            update(QuizPollRow)
-            .where(
-                QuizPollRow.item_id.is_(None),
-                QuizPollRow.delivery_id == PracticeDeliveryRow.id,
-                PracticeDeliveryRow.lesson_id == LessonRow.id,
-                ItemRow.key == LessonRow.topic_id + f":{CORE_SLUG}",
-            )
-            .values(item_id=ItemRow.id)
-        )
-        async with session_scope(self._sessions) as session:
-            return int(narrow(CursorResult[Any], await session.execute(statement)).rowcount or 0)
-
-    async def replay_reviews(self) -> int:
-        """Rate every stored quiz answer and graded translation that has no review log yet, oldest first."""
-        events: list[tuple[datetime, int, int, int, str, str, dict[str, Any]]] = []
-        async with session_scope(self._sessions) as session:
-            answers = (
-                await session.execute(
-                    select(QuizAnswerRow, QuizPollRow.item_id)
-                    .join(QuizPollRow, QuizPollRow.id == QuizAnswerRow.poll_id)
-                    .where(QuizPollRow.item_id.is_not(None))
-                )
-            ).all()
-            for quiz_answer, poll_item_id in answers:
-                assert poll_item_id is not None  # filtered by the query
-                rating = quiz_rating(quiz_answer.is_correct)
-                ref = f"quiz_answer:{quiz_answer.id}"
-                quiz_payload: dict[str, Any] = {"poll_id": quiz_answer.poll_id}
-                events.append(
-                    (quiz_answer.answered_at, quiz_answer.learner_id, poll_item_id, rating, "quiz", ref, quiz_payload)
-                )
-            graded = (
-                await session.execute(
-                    select(TranslationAnswerRow, LessonRow.topic_id)
-                    .join(PracticeDeliveryRow, PracticeDeliveryRow.id == TranslationAnswerRow.delivery_id)
-                    .join(LessonRow, LessonRow.id == PracticeDeliveryRow.lesson_id)
-                    .where(TranslationAnswerRow.status == "graded", TranslationAnswerRow.grade.is_not(None))
-                )
-            ).all()
-            for answer, topic_id in graded:
-                item = await _core_item(session, topic_id)
-                if item is None or answer.graded_at is None:
-                    continue
-                for sentence in TranslationGrade.model_validate(answer.grade).sentences:
-                    sentence_rating = translation_rating(sentence.verdict)
-                    if sentence_rating is None:
-                        continue
-                    ref = f"translation_answer:{answer.id}:{sentence.n}"
-                    verdict: dict[str, Any] = {"verdict": sentence.verdict}
-                    events.append(
-                        (answer.graded_at, answer.learner_id, item.id, sentence_rating, "translation", ref, verdict)
-                    )
-
-            applied = 0
-            for at, learner_id, item_id, rating, source, source_ref, payload in sorted(events, key=lambda e: e[0]):
-                _, is_new = await _review_card(
-                    session,
-                    self._scheduler,
-                    learner_id=learner_id,
-                    item_id=item_id,
-                    rating=rating,
-                    at=at,
-                    source=source,
-                    source_ref=source_ref,
-                    payload=payload,
-                )
-                applied += is_new
-            return applied
 
 
 class PracticeRepo:

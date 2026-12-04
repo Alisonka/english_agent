@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, date, datetime, time
 from typing import Any
 
@@ -11,7 +10,7 @@ from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 
 from conftest import lesson_payload
 from english_agent.bot.app import build_dispatcher
-from english_agent.bot.deps import BotDeps, InProcessJobs
+from english_agent.bot.deps import BotDeps
 from english_agent.bot.handlers import DISPUTED, NO_PLAN_YET, parse_interests
 from english_agent.config import Settings
 from english_agent.grading import Grader, grade_answer, refresh_profile_safely
@@ -420,46 +419,6 @@ async def test_dispute_flags_the_grade() -> None:
 
 
 # --- background jobs of the bot process -------------------------------------------
-
-
-async def test_in_process_jobs_run_in_the_background_and_drain() -> None:
-    stores, practice = await practice_stores()
-    task = await practice.open_translation("42")
-    assert task is not None
-    answer = await practice.start_translation_answer(task.delivery.id, task.learner_id, "There is a window.")
-    assert answer is not None
-    telegram = FakeTelegram()
-    jobs = InProcessJobs(stores, Sender(fake_bot(telegram)), good_grade)
-
-    await jobs.grade_translation(answer.id)
-    assert jobs.pending == 1  # handed off: the handler returns at once
-    await jobs.drain(timeout=5)
-
-    assert practice.translation_answers[answer.id].status == "graded"
-    assert jobs.pending == 0
-
-
-async def test_draining_cancels_jobs_that_overrun() -> None:
-    stores, _ = await practice_stores()
-    started: list[bool] = []
-
-    async def slow(lesson: Lesson, text: str) -> TranslationGrade:
-        started.append(True)
-        await asyncio.sleep(60)
-        raise AssertionError("never finishes")
-
-    practice = fake_practice(stores)
-    task = await practice.open_translation("42")
-    assert task is not None
-    answer = await practice.start_translation_answer(task.delivery.id, task.learner_id, "x")
-    assert answer is not None
-    jobs = InProcessJobs(stores, Sender(fake_bot(FakeTelegram())), slow)
-    await jobs.grade_translation(answer.id)
-    await asyncio.sleep(0)
-    await jobs.drain(timeout=0.01)
-
-    assert started and jobs.pending == 0
-    assert practice.translation_answers[answer.id].status == "pending"  # left for a later retry
 
 
 async def test_why_answers_with_the_reason_of_todays_plan() -> None:
