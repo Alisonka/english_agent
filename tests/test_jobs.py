@@ -11,6 +11,7 @@ import pytest
 from conftest import lesson_payload
 from english_agent.config import Settings
 from english_agent.jobs import tasks
+from english_agent.jobs.broker import BATCH_QUEUE, DELIVERY_QUEUE, INTERACTIVE_QUEUE, broker
 from english_agent.jobs.dedup import LocalDeduper, enqueue, lesson_key
 from english_agent.jobs.deps import WorkerDeps
 from english_agent.jobs.planner import plan_tick
@@ -41,6 +42,28 @@ async def never_grade(lesson: Lesson, text: str) -> TranslationGrade:
 
 def deps(stores: Stores, telegram: FakeTelegram | None = None, grade: Any = never_grade) -> WorkerDeps:
     return WorkerDeps(runtime(stores, telegram), LocalDeduper(), grade)
+
+
+# --- the streams -------------------------------------------------------------------------------
+
+
+def test_every_job_is_on_the_stream_of_its_kind_of_waiting() -> None:
+    streams = {name: task.labels.get("queue_name") for name, task in broker.get_all_tasks().items()}
+
+    def on(stream: str) -> set[str]:
+        return {name for name, queue in streams.items() if queue == stream}
+
+    # A learner or the clock is waiting: seconds matter, so nothing bulky shares this stream.
+    assert on(INTERACTIVE_QUEUE) == {
+        "schedule_tick",
+        "grade_translation",
+        "arbitrate_dispute",
+        "answer_tutor_question",
+        "continue_exam",
+    }
+    # Thousands of sends share a minute: they must not delay the above, nor wait for a content run.
+    assert on(DELIVERY_QUEUE) == {"deliver_lesson", "deliver_practice"}
+    assert on(BATCH_QUEUE) == set(streams) - on(INTERACTIVE_QUEUE) - on(DELIVERY_QUEUE)  # none without a stream
 
 
 # --- the tick's plan ---------------------------------------------------------------------------
