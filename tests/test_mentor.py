@@ -136,6 +136,17 @@ async def test_without_new_evidence_no_model_is_called(sessions: SessionFactory,
     assert record is not None and record.state == "running" and record.plan is None  # the morning plans it
 
 
+async def test_a_missed_day_alone_starts_no_session(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, _ = await setup(sessions, lesson)
+    silent = await LearnerRepo(sessions).get_or_create("43", "A2")
+    await LessonRepo(sessions).record_sent(silent.id, date(2026, 11, 3), lesson, [2], curriculum_version=1)
+    await runtime.stores.evidence.record(
+        silent.id, "missed_day", source_ref="missed_day:1", topic_id=None, payload={"streak": 1}, at=NOW
+    )
+
+    assert await session(runtime, repos, silent, ScriptedLLM([])) == "no_new_evidence"
+
+
 async def test_an_ordinary_day_calls_no_model(sessions: SessionFactory, lesson: Lesson) -> None:
     runtime, repos, learner = await setup(sessions, lesson, mentor_triggers="events")  # one wrong answer: no trigger
 

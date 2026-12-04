@@ -46,6 +46,7 @@ from english_agent.models.storage import (
     QuizPollRecord,
     QuizResult,
     SentStep,
+    SilentDay,
     TranslationAnswerRecord,
 )
 from english_agent.models.topic import LessonStep, TopicContent
@@ -756,6 +757,23 @@ class FakePractice:
             results=[(p.question, self.poll_answers[(p.id, telegram_chat_id)]) for p in answered],
             translation_follows=day is not None and day.status == "sent",
         )
+
+    async def silent_days(self, learner_id: int, before: date, *, limit: int) -> list[SilentDay]:
+        learner = await self._learners.get_by_id(learner_id)
+        chat_id = learner.telegram_chat_id if learner is not None else ""
+        silent: list[SilentDay] = []
+        day = before - timedelta(days=1)
+        while len(silent) < limit:
+            row = self._lessons.rows.get((learner_id, day))
+            sent = [d for d in self.deliveries.values() if row is not None and d.lesson_id == row.id and d.sent_at]
+            asked = {d.id for d in sent if d.kind in ("quiz", "translation")}
+            voted = any(p.delivery_id in asked and (p.id, chat_id) in self.poll_answers for p in self.polls.values())
+            translated = any(a.delivery_id in asked for a in self.translation_answers.values())
+            if row is None or not asked or voted or translated:
+                break
+            silent.append(SilentDay(lesson_id=row.id, day=day, topic_id=row.topic_id if row.status == "sent" else None))
+            day -= timedelta(days=1)
+        return silent
 
     async def asked(self, learner_id: int, since: datetime) -> AskedHistory:
         learner_of = {row.id: row.learner_id for row in self._lessons.rows.values()}

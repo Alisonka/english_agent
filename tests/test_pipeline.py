@@ -28,7 +28,17 @@ from english_agent.session_runner import TopicSession
 from english_agent.srs import GOOD
 from english_agent.storage import Stores, open_stores
 from english_agent.telegram import Sender, make_bot
-from fakes import FakeExams, FakeKnowledge, FakeLearners, FakeLessons, fake_contents, fake_items, fake_stores
+from fakes import (
+    FakeEvidence,
+    FakeExams,
+    FakeKnowledge,
+    FakeLearners,
+    FakeLessons,
+    fake_contents,
+    fake_items,
+    fake_practice,
+    fake_stores,
+)
 from telegram_fake import FakeTelegram, blocked_by, fake_sender
 
 
@@ -563,6 +573,78 @@ async def test_failed_day_keeps_its_topic_for_the_next_day(
     assert lessons.rows[(learner.id, tomorrow)].status == "sent"
     assert asked[0] == asked[1]  # the same topic
     assert len(sent) == 2  # the failure notice, then the lesson
+
+
+async def _quiz_went_out(stores: Stores, lesson_id: int, question: Any, poll_id: str) -> None:
+    """The day's quiz as the practice job leaves it: claimed, one poll, sent."""
+    practice = fake_practice(stores)
+    quiz = await practice.claim_delivery(lesson_id, "quiz", 1)
+    assert quiz is not None
+    await practice.add_poll(
+        quiz.id, position=0, telegram_poll_id=poll_id, telegram_message_id=1, item_id=None, question=question
+    )
+    await practice.mark_sent(quiz.id, [1])
+
+
+async def test_a_learner_who_stopped_answering_is_paused_with_a_way_back(
+    run_tick: Tick, lesson: Lesson, generated: list[str], fake_telegram: None, sent: Sent
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    settings = make_settings(telegram_bot_token="123:TOKEN", inactivity_pause_days=2)
+    days = [START + timedelta(days=offset) for offset in range(4)]
+    for day in days[:2]:  # two days: the step and its quiz go out, nothing comes back
+        await run_tick(stores, msk(9, 0, day), settings)
+        await _quiz_went_out(stores, lessons.rows[(learner.id, day)].id, lesson.quiz[0], f"p{day.day}")
+
+    await run_tick(stores, msk(9, 0, days[2]), settings)
+
+    paused = await stores.learners.get_by_id(learner.id)
+    assert paused is not None and paused.paused_at is not None and not paused.receives_lessons
+    assert sent[-1]["text"] == pipeline.INACTIVE_PAUSED and len(sent) == 3  # two steps, then the note
+    assert lessons.rows[(learner.id, days[2])].status == "skipped"  # the day is closed, not retried every minute
+    missed = [r for r in cast(FakeEvidence, stores.evidence).records if r.kind == "missed_day"]
+    assert [r.payload["streak"] for r in missed] == [1, 2]
+
+    await stores.learners.set_paused("42", False)  # /resume
+    await run_tick(stores, msk(9, 0, days[3]), settings)
+    assert lessons.rows[(learner.id, days[3])].status == "sent"  # the count starts anew: no second pause
+
+
+async def test_one_answer_keeps_the_lessons_coming(
+    run_tick: Tick, lesson: Lesson, generated: list[str], fake_telegram: None, sent: Sent
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    settings = make_settings(telegram_bot_token="123:TOKEN", inactivity_pause_days=2)
+    days = [START + timedelta(days=offset) for offset in range(3)]
+    for day in days[:2]:
+        await run_tick(stores, msk(9, 0, day), settings)
+        await _quiz_went_out(stores, lessons.rows[(learner.id, day)].id, lesson.quiz[0], f"p{day.day}")
+    await fake_practice(stores).record_poll_answer(f"p{days[1].day}", "42", [0])  # a vote, right or wrong
+
+    await run_tick(stores, msk(9, 0, days[2]), settings)
+
+    assert lessons.rows[(learner.id, days[2])].status == "sent"
+    missed = [r for r in cast(FakeEvidence, stores.evidence).records if r.kind == "missed_day"]
+    assert [r.payload["day"] for r in missed] == [days[0].isoformat()]  # the first day only: the run was broken
+
+
+async def test_inactivity_pause_can_be_turned_off(
+    run_tick: Tick, lesson: Lesson, generated: list[str], fake_telegram: None, sent: Sent
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    settings = make_settings(telegram_bot_token="123:TOKEN", inactivity_pause_days=0)
+    days = [START + timedelta(days=offset) for offset in range(3)]
+    for day in days[:2]:
+        await run_tick(stores, msk(9, 0, day), settings)
+        await _quiz_went_out(stores, lessons.rows[(learner.id, day)].id, lesson.quiz[0], f"p{day.day}")
+
+    await run_tick(stores, msk(9, 0, days[2]), settings)
+
+    assert lessons.rows[(learner.id, days[2])].status == "sent"  # never paused, but the missed days are on record
+    assert len([r for r in cast(FakeEvidence, stores.evidence).records if r.kind == "missed_day"]) == 2
 
 
 async def test_finished_course_is_announced_once(run_tick: Tick, fake_telegram: None, sent: Sent) -> None:

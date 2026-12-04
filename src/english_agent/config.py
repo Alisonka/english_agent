@@ -94,6 +94,9 @@ class Settings(BaseSettings):
     timezone: str = "Europe/Moscow"
     # A lesson not sent within this many hours after its send time is not sent that day.
     lesson_catch_up_hours: int = Field(default=6, ge=1, le=23)
+    # A learner who answered nothing for this many days in a row is paused, with a note on how to
+    # come back (/resume): nobody gets a step, a quiz and a task a day for weeks unread. 0: never.
+    inactivity_pause_days: int = Field(default=7, ge=0)
 
     # Practice after the lesson: the quiz QUIZ_DELAY_MINUTES after the lesson, the translation
     # task at TRANSLATION_SEND_TIME but at least PRACTICE_GAP_MINUTES after the quiz; nothing
