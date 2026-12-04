@@ -52,7 +52,7 @@ def rank_urls(urls: list[str], keywords: list[str], limit: int) -> list[SearchHi
     return hits[:limit]
 
 
-class ResearchTools(Protocol):  # утиная типизация (duck typing)
+class ResearchTools(Protocol):
     async def search_site(self, site: Site, keywords: list[str], limit: int = 5) -> list[SearchHit]: ...
 
     async def fetch_page(self, url: str) -> PageContent: ...
@@ -77,7 +77,7 @@ class LiveResearchTools:
         current = url
         for _ in range(MAX_REDIRECTS + 1):
             site = site_for_url(current)
-            if site is None or not site.is_article(current):  # allowlist - ограничиваем агента
+            if site is None or not site.is_article(current):  # the allowlist: the agent reads these sites only
                 raise ValueError(f"URL is outside the allowed sites: {current}")
             response = await self._http.get(current, follow_redirects=False)
             if not response.has_redirect_location:

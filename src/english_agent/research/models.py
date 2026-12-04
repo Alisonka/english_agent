@@ -9,16 +9,14 @@ from english_agent.versions import Provenance
 
 NOT_FOUND_MESSAGE = "нет на сайте"
 
-# контракты
 
-
-class SearchHit(BaseModel):  # результат поискового шага
+class SearchHit(BaseModel):
     url: str
     slug: str
     score: int
 
 
-class PageContent(BaseModel):  # скачанное содержимое страницы
+class PageContent(BaseModel):
     url: str
     title: str
     text: str
@@ -30,7 +28,7 @@ class NoteExample(BaseModel):
     ru: str | None = Field(default=None, max_length=240)
 
 
-class TopicNotes(BaseModel):  # Это то, что research-подагент передаёт планировщику темы и писателю шагов.
+class TopicNotes(BaseModel):
     """What the research subagent hands to the topic planner and the step writer. Grounded in one fetched page."""
 
     site: Literal["englex", "skyeng", "skysmart"]
@@ -44,7 +42,7 @@ class TopicNotes(BaseModel):  # Это то, что research-подагент п
     typical_mistakes: list[str] = Field(default_factory=list, max_length=8)
 
 
-class ToolCallRecord(BaseModel):  # запись об одном вызове инструмента
+class ToolCallRecord(BaseModel):
     step: int
     tool: str
     arguments: dict[str, Any]
@@ -52,7 +50,7 @@ class ToolCallRecord(BaseModel):  # запись об одном вызове и
     summary: str
 
 
-class ResearchResult(BaseModel):  # результат работы research-подагента
+class ResearchResult(BaseModel):
     topic_id: str
     status: Literal["found", "not_found", "failed"]
     message: str
