@@ -164,12 +164,20 @@ the tracer is a no-op, so CI and normal runs are unaffected. HTTP spans come for
 free via `opentelemetry-instrumentation-httpx`; the Telegram bot token is scrubbed
 from captured URLs.
 
-Each `llm.chat` span carries token usage, an estimated `gen_ai.usage.cost_usd`, and
-a `gen_ai.content.completion` event with *what the model answered* - its text and
-tool-call arguments, i.e. the research notes (`finish`) and the finished lesson
-(`submit_lesson`). Prompts and fetched page *text* are never put on spans. Because
-the capture only happens on recording spans, it costs nothing when tracing is off
-(no endpoint configured).
+Each `llm.chat` span carries the model, token usage (cache reads and writes apart), an
+estimated `gen_ai.usage.cost` in USD, the fingerprint of its system prompt (the same one
+as in the stored output's provenance, so calls group by prompt version) and
+`gen_ai.completion`: *what the model answered*, its text and tool-call arguments, i.e. the
+research notes, a written step, a grade. What was *sent* to the model (the learner's own
+sentences, whole fetched pages) is put on the span as `gen_ai.prompt` only with
+`TRACE_LLM_INPUT=true`. Because the capture only happens on recording spans, it costs
+nothing when tracing is off (no endpoint configured).
+
+Every job is the root of its own trace, linked to the code that enqueued it, so a trace is
+one unit of work: a Mentor session, a topic's content run, a grade, a dispute, a tutor
+answer. Those are always kept. The routine traces (the minute tick, a day's sends, each
+Telegram update, a worker polling Redis) say the same thing by the thousand, so
+`TRACES_SAMPLE_RATIO` keeps a share of them (compose: one in ten).
 
 The cost is estimated locally from token counts using the price table in
 [src/english_agent/llm/pricing.py](src/english_agent/llm/pricing.py) (the API does
@@ -207,9 +215,10 @@ TRACES_ENDPOINT=https://cloud.langfuse.com/api/public/otel
 TRACES_HEADERS=Authorization=Basic <base64 of public-key:secret-key>
 ```
 
-A job that works for one learner names them on its trace as `user.id` (the learner's
-row id: a pseudonym, never the chat id) and their study day as `session.id`, the two
-attributes trace backends group by.
+A job that works for one learner names them on every span of its trace as `user.id` (the
+learner's row id: a pseudonym, never the chat id) and their study day as `session.id`, the
+two attributes trace backends group by: cost and latency per learner and per study day
+are read straight off the model-call spans.
 
 ## Requirements
 
@@ -284,6 +293,8 @@ Configuration is read from environment variables or a local `.env` file (see
 | `SITEMAP_TTL_DAYS` | no | `7` | Days a cached sitemap stays fresh |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | no | – | OTLP/HTTP endpoint for traces (e.g. `http://localhost:4318`); unset disables tracing. Compose sets it for its services |
 | `TRACES_ENDPOINT` / `TRACES_HEADERS` | for compose | the stack's Jaeger / – | Another OTLP/HTTP backend for the compose services' traces, and its auth headers (see Tracing) |
+| `TRACES_SAMPLE_RATIO` | no | `1.0` (compose: `0.1`) | Share of routine traces kept (the tick, sends, bot updates); traces of model work are always kept |
+| `TRACE_LLM_INPUT` | no | `false` | Also record what was sent to the model on `llm.chat` spans (learners' sentences, fetched pages) |
 | `JAEGER_MAX_TRACES` | for compose | `50000` | Traces the compose `jaeger` service keeps in memory |
 | `GRAFANA_PASSWORD` | for compose | `admin` | Grafana's admin password in the `observability` profile (the default must be changed at the first login) |
 | `HTTP_TIMEOUT_SECONDS` | no | `20` | Timeout of research and Telegram HTTP requests |
@@ -457,9 +468,10 @@ docker compose logs worker | grep '"chat_id": "42"'
 docker compose logs worker | grep '"job": "deliver_lesson"' | grep ERROR
 ```
 
-**Traces.** Jaeger shows each job as `job.<name>`, continuing the trace of whatever
-enqueued it, with the database queries, Redis calls, Claude calls (`llm.chat`, tokens
-and estimated cost) and Telegram requests (bot token redacted) inside.
+**Traces.** Jaeger shows each job as a trace of its own, `job.<name>` (with a link to the
+tick or the update that enqueued it), and each Telegram update as `bot.update`, with the
+database queries, Redis calls, Claude calls (`llm.chat`, tokens and estimated cost) and
+Telegram requests (bot token redacted) inside.
 
 **Metrics.** The bot and each worker serve Prometheus metrics on port 9100 of the
 compose network (`bot:9100`, `worker:9100`, `worker-delivery:9100`, `worker-interactive:9100`). The
