@@ -102,7 +102,7 @@ async def run_mentor_session(
         return "off"
     before = day - timedelta(days=1)
     state = (await runtime.stores.lessons.states([(learner.id, before)])).get((learner.id, before))
-    if state is None or state.status != "sent":
+    if state is None or state.status not in ("sent", "skipped"):  # "skipped": the day is over, with or without a step
         MENTOR_SESSIONS.labels("today_not_sent").inc()
         return "today_not_sent"
     if not await repos.plans.start(learner.id, day):

@@ -12,6 +12,7 @@ from english_agent.practice_select import (
     StepBank,
     TaggedQuestion,
     assemble_quiz,
+    assemble_review_quiz,
     assemble_translation,
     bank_from_lesson,
     bank_from_step,
@@ -138,3 +139,13 @@ def test_bank_from_lesson_uses_the_core_item() -> None:
     assert bank.item_key == "there_is_are:core" and bank.item_id == 4
     assert len(bank.questions) == 3 and len(bank.sentences) == 3
     assert all(tagged.item_id == 4 for tagged in bank.questions)
+
+
+def test_a_review_quiz_takes_its_size_from_the_picks_in_turn() -> None:
+    first, second = _bank(1, "a:core", "a"), _bank(2, "b:core", "b")
+    picks = [_pick(first, "due", same_topic=False), _pick(second, "weak", same_topic=False)]
+
+    block = assemble_review_quiz(picks, 3, rng=random.Random(1))
+
+    assert [q.item_key for q in block.questions] == ["a:core", "b:core", "a:core"]
+    assert assemble_review_quiz([], 3).questions == []

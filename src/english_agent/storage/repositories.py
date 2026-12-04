@@ -173,6 +173,10 @@ class LessonStore(Protocol):
         self, learner_id: int, day: date, *, topic_id: str, cefr: Cefr, reason: str, curriculum_version: int | None
     ) -> LessonRecord: ...
 
+    async def record_practice_day(
+        self, learner_id: int, day: date, *, day_type: str, cefr: Cefr, curriculum_version: int | None
+    ) -> LessonRecord: ...
+
     async def list_sent(self) -> list[LessonRecord]: ...
 
     async def statuses(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonStatus]: ...
@@ -1189,6 +1193,33 @@ class LessonRepo:
                 .values(status="skipped", claimed_at=None, error=func.coalesce(LessonRow.error, "not sent that day"))
             )
             return int(narrow(CursorResult[Any], result).rowcount or 0)
+
+    async def record_practice_day(
+        self, learner_id: int, day: date, *, day_type: str, cefr: Cefr, curriculum_version: int | None
+    ) -> LessonRecord:
+        """The row of a day without a step (reviews, an exam): closed for delivery, and no part of the course.
+
+        It is "skipped", so the scheduler stops offering the day and progression does not count it; its
+        `topic_id` holds the day type. A row already there is returned as it is.
+        """
+        statement = (
+            insert(LessonRow)
+            .values(
+                learner_id=learner_id,
+                lesson_date=day,
+                topic_id=day_type,
+                cefr=cefr,
+                curriculum_version=curriculum_version,
+                schema_version=SCHEMA_VERSIONS["lesson"],
+                status="skipped",
+            )
+            .on_conflict_do_nothing(index_elements=["learner_id", "lesson_date"])
+        )
+        async with session_scope(self._sessions) as session:
+            await session.execute(statement)
+            row = await self._find(session, learner_id, day)
+            assert row is not None
+            return LessonRecord.model_validate(row)
 
     async def _save(self, learner_id: int, day: date, **values: Any) -> LessonRecord:
         """Insert the day's row, or overwrite an earlier failed attempt; a sent lesson is final."""

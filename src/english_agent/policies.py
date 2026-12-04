@@ -15,6 +15,7 @@ from english_agent.models.plan import STEP_DAYS, DayPlan
 from english_agent.topic_graph import TopicGraph
 
 DEFAULT_QUIZ_SIZE = 5
+LIGHT_DAY_QUIZ = 3
 MIN_QUIZ_WITH_DUE = 3  # due reviews may not be cut below this many questions
 MAX_DAY_MINUTES = 25
 MAX_DAY_MESSAGES = 10  # a full day: 5 polls, the summary, the step, a cheat sheet, the translation task
@@ -138,14 +139,18 @@ class DryRun:
         }
 
 
+def quiz_size_for(asked: int | None, *, light: bool) -> int:
+    """How many questions a day's quiz has: the plan's size or the default, capped on a light day."""
+    size = asked or DEFAULT_QUIZ_SIZE
+    return min(size, LIGHT_DAY_QUIZ) if light else size
+
+
 def dry_run(plan: DayPlan, context: PolicyContext) -> DryRun:
     """What the draft would make of the day: questions, predicted success, load."""
     if plan.day_type == "exam":
         questions = 4 * len(plan.exam_topic_ids)
         return DryRun(questions, _mean(context.question_chances), questions * EXAM_QUESTION_MINUTES, questions + 1)
-    questions = plan.practice.quiz_size or DEFAULT_QUIZ_SIZE
-    if plan.day_type == "light_day":
-        questions = min(questions, 3)
+    questions = quiz_size_for(plan.practice.quiz_size, light=plan.day_type == "light_day")
     minutes = questions * QUESTION_MINUTES
     messages = questions + 1  # the quiz polls and the summary
     if plan.step is not None:
