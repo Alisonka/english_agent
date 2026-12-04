@@ -204,7 +204,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `TELEGRAM_WEBHOOK_URL` / `TELEGRAM_WEBHOOK_SECRET` / `TELEGRAM_WEBHOOK_PORT` | no | – / – / `8080` | Receive updates by webhook instead of long polling |
 | `ADMIN_CHAT_ID` | no | – | Chat that receives operational alerts |
 | `LESSON_CATCH_UP_HOURS` | no | `6` | A lesson not sent this long after its send time is not sent that day |
-| `JOB_QUEUE` | no | `batch` | The job stream this worker reads: `batch` or `interactive` (compose sets it) |
+| `JOB_QUEUE` | no | `batch` | The job stream this worker reads: `batch`, `delivery` or `interactive` (compose sets it) |
 | `JOB_MAX_ATTEMPTS` | no | `5` | Attempts of a failing background job |
 | `LESSON_CLAIM_STALE_MINUTES` | no | `10` | A lesson claimed this long ago by a dead worker is taken over |
 | `CONTENT_GENERATION_STALE_MINUTES` | no | `20` | A lesson being written this long ago by a dead worker is taken over |
@@ -277,11 +277,15 @@ Everything runs on the server (`ssh vpn`) as one docker compose stack, see
 - `bot` — `python -m english_agent.bot`: answers commands, quiz answers and
   translations (aiogram 3, long polling, updates handled concurrently) and hands
   gradings to the queue;
-- `worker` — `taskiq worker`: runs the jobs (lessons, practice, gradings, profile
-  refreshes, writing lessons ahead), up to 16 at once; scale it with
+- `worker` — `taskiq worker` on the `batch` stream: long model work (writing topics ahead, the
+  Mentor's sessions, profile refreshes), up to 16 jobs at once; scale it with
   `docker compose up -d --scale worker=2`;
-- `worker-interactive` — the same worker on its own stream (`JOB_QUEUE=interactive`): gradings, disputes,
-  tutor answers, exams, practice and the scheduler's tick, so a content run never delays them;
+- `worker-delivery` — the same worker on the `delivery` stream (`JOB_QUEUE=delivery`): the day's
+  lessons and practice. Thousands of them share a minute and each mostly waits for Telegram's rate
+  limits, so it runs up to 32 at once and never queues behind a content run;
+- `worker-interactive` — the same worker on the `interactive` stream: gradings, disputes, tutor
+  answers, exams and the scheduler's tick. A learner (or the clock) is waiting, so these never queue
+  behind a wave of sends;
 - `scheduler` — `taskiq scheduler`: exactly one; every minute it enqueues the job
   `schedule_tick`, which works out from PostgreSQL what is due and enqueues it;
   every six hours `prewarm_content` writes the next lesson of every active learner
@@ -294,7 +298,7 @@ minutes, so a dead scheduler or worker does not stop lessons silently.
 ```bash
 cd ~/english_agent && git pull
 docker compose up -d --build --remove-orphans   # migrate applies new migrations, then the rest restarts
-docker compose logs -f bot worker scheduler
+docker compose logs -f bot worker worker-delivery worker-interactive scheduler
 docker compose run --rm --no-deps worker python -m english_agent.pipeline --topic there_is_are   # manual run
 ```
 
@@ -322,7 +326,7 @@ Claude requests in flight with SDK retries and a timeout, `DB_POOL_SIZE` +
 retried. On SIGTERM the bot finishes the updates in progress and the worker waits up
 to four minutes for running jobs; a job cut short is taken over as above.
 
-`bot` and `worker` write a heartbeat file every 30 seconds; their healthcheck fails
+The bot and the workers write a heartbeat file every 30 seconds; their healthcheck fails
 (and Docker restarts them) when it is older than two minutes.
 
 From a laptop, reach the database and the Jaeger UI through an SSH tunnel:
@@ -348,7 +352,7 @@ enqueued it, with the database queries, Redis calls, Claude calls (`llm.chat`, t
 and estimated cost) and Telegram requests (bot token redacted) inside.
 
 **Metrics.** The bot and each worker serve Prometheus metrics on port 9100 of the
-compose network (`bot:9100`, `worker:9100`); what to watch:
+compose network (`bot:9100`, `worker:9100`, `worker-delivery:9100`, `worker-interactive:9100`); what to watch:
 
 | Metric | Watch for |
 | --- | --- |
@@ -377,12 +381,12 @@ docker compose exec postgres psql -U english_agent -c \
 docker compose run --rm --no-deps worker python -m english_agent.pipeline --chat 42
 # pause a learner
 docker compose exec postgres psql -U english_agent -c "UPDATE learners SET paused_at = now() WHERE telegram_chat_id = '42'"
-# what is queued
-docker compose exec redis redis-cli XLEN english_agent
+# what is waiting in each stream (`lag`: jobs no worker has taken yet)
+for s in english_agent english_agent:delivery english_agent:interactive; do docker compose exec redis redis-cli XINFO GROUPS $s; done
 ```
 
 To rotate the bot token, change `TELEGRAM_BOT_TOKEN` in `.env` and run
-`docker compose up -d bot worker`. Restore a backup with `pg_restore` into a stopped
+`docker compose up -d bot worker worker-delivery worker-interactive`. Restore a backup with `pg_restore` into a stopped
 stack (see Backups); Redis needs nothing, the scheduler rebuilds the queue.
 
 **Load test.** `scripts/soak.py` puts N learners on the same minute and runs the

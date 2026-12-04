@@ -19,7 +19,7 @@ from english_agent.arbiter import arbitrate
 from english_agent.examiner import continue_exam
 from english_agent.grading import give_up_grading, grade_answer, refresh_profile_safely
 from english_agent.interlocutor import make_tutor
-from english_agent.jobs.broker import BATCH_QUEUE, INTERACTIVE_QUEUE, broker
+from english_agent.jobs.broker import BATCH_QUEUE, DELIVERY_QUEUE, INTERACTIVE_QUEUE, broker
 from english_agent.jobs.dedup import (
     arbiter_key,
     content_key_for,
@@ -94,7 +94,7 @@ async def schedule_tick(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> None:
         await deps.ticks.mark(now.timestamp())
 
 
-@broker.task(task_name="deliver_lesson", queue_name=BATCH_QUEUE)
+@broker.task(task_name="deliver_lesson", queue_name=DELIVERY_QUEUE)
 async def deliver_lesson(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> int:
     lesson_day = date.fromisoformat(day)
     async with _job(deps, lesson_key(learner_id, lesson_day), learner_id=learner_id):
@@ -145,7 +145,7 @@ async def plan_day(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(w
             )
 
 
-@broker.task(task_name="deliver_practice", queue_name=INTERACTIVE_QUEUE)
+@broker.task(task_name="deliver_practice", queue_name=DELIVERY_QUEUE)
 async def deliver_practice(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> str | None:
     lesson_day = date.fromisoformat(day)
     async with _job(deps, practice_key(learner_id, lesson_day), learner_id=learner_id):
@@ -249,7 +249,7 @@ async def generate_content(topic_id: str, cefr: Cefr, deps: WorkerDeps = TaskiqD
         return None if record is None else record.status
 
 
-@broker.task(task_name="mentor_maintenance", schedule=[{"cron": "41 * * * *"}])
+@broker.task(task_name="mentor_maintenance", queue_name=BATCH_QUEUE, schedule=[{"cron": "41 * * * *"}])
 async def mentor_maintenance(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> int:
     """Across all learners: score the expectations that came due and close stale hypotheses."""
     if deps.mentor is None or deps.runtime.settings.mentor_mode == "off":
