@@ -154,7 +154,7 @@ async def test_no_session_before_the_days_lesson_went_out(sessions: SessionFacto
 
 async def test_running_out_of_steps_falls_back_and_keeps_the_trace(sessions: SessionFactory, lesson: Lesson) -> None:
     runtime, repos, learner = await setup(sessions, lesson, mentor_max_steps=3)
-    llm = ScriptedLLM([turn(("due_reviews", {}))] * 3)
+    llm = ScriptedLLM([turn(("learner_snapshot", {}))] * 3)
 
     assert await session(runtime, repos, learner, llm) == "fallback"
     record = await runtime.stores.plans.get(learner.id, DAY)
@@ -164,7 +164,7 @@ async def test_running_out_of_steps_falls_back_and_keeps_the_trace(sessions: Ses
 
 async def test_the_budget_stops_a_session_and_the_fallback_plans(sessions: SessionFactory, lesson: Lesson) -> None:
     runtime, repos, learner = await setup(sessions, lesson, mentor_max_calls=5, mentor_max_cost_usd=0.02)
-    llm = ScriptedLLM([turn(("due_reviews", {}), cost=0.015)] * 5)
+    llm = ScriptedLLM([turn(("learner_snapshot", {}), cost=0.015)] * 5)
 
     assert await session(runtime, repos, learner, llm) == "fallback"
     record = await runtime.stores.plans.get(learner.id, DAY)

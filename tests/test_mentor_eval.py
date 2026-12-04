@@ -49,7 +49,7 @@ async def test_a_scenario_is_decided_through_the_real_policy() -> None:
 async def test_the_eval_stops_at_its_cost_cap() -> None:
     rows, accuracy = sent_steps(steady())
     view = LearnerView("A2", DAY, rows, accuracy, set())
-    llm = ScriptedLLM([turn("due_reviews", {}, cost=0.6)] * 3)
+    llm = ScriptedLLM([turn("learner_snapshot", {}, cost=0.6)] * 3)
 
     with pytest.raises(BudgetExceeded):
         await decide_plan(llm, view, Budget(10, 1.0))
