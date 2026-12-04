@@ -300,6 +300,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `TELEGRAM_WEBHOOK_URL` / `TELEGRAM_WEBHOOK_SECRET` / `TELEGRAM_WEBHOOK_PORT` | no | – / – / `8080` | Receive updates by webhook instead of long polling |
 | `ADMIN_CHAT_ID` | no | – | Chat that receives operational alerts |
 | `LESSON_CATCH_UP_HOURS` | no | `6` | A lesson not sent this long after its send time is not sent that day |
+| `INACTIVITY_PAUSE_DAYS` | no | `7` | A learner who answered nothing this many days in a row is paused and told how to come back (/resume); `0` never pauses |
 | `JOB_QUEUE` | no | `batch` | The job stream this worker reads: `batch`, `delivery` or `interactive` (compose sets it) |
 | `JOB_MAX_ATTEMPTS` | no | `5` | Attempts of a failing background job |
 | `LESSON_CLAIM_STALE_MINUTES` | no | `10` | A lesson claimed this long ago by a dead worker is taken over |
@@ -359,7 +360,11 @@ learner keeps their own schedule; `LESSON_SEND_TIME`, `TRANSLATION_SEND_TIME`,
 A lesson is due from the learner's send time for `LESSON_CATCH_UP_HOURS`
 (a restart or a deploy inside that window still sends it); a failed day is not
 retried that day, and its topic comes the next day. A learner who blocks the
-bot is deactivated until they send /start again. To give an existing learner a
+bot is deactivated until they send /start again. A learner who simply stops
+answering is not messaged forever: every day whose quiz and translation task
+got no answer at all is recorded as `missed_day` evidence, and after
+`INACTIVITY_PAUSE_DAYS` such days in a row the course pauses itself with one
+message on how to continue (/resume picks up at the same step). To give an existing learner a
 schedule other than the defaults, e.g. the values of an older `.env`:
 
 ```bash
@@ -467,6 +472,7 @@ compose network (`bot:9100`, `worker:9100`, `worker-delivery:9100`, `worker-inte
 | `english_agent_jobs_total{outcome="error"}` | a rising rate: jobs failing |
 | `english_agent_job_duration_seconds{task="deliver_lesson"}` | lessons taking minutes: content not prewarmed, Claude slow |
 | `english_agent_lessons_sent_total`, `english_agent_lessons_failed_total` | sent per day vs. learners due |
+| `english_agent_learners_paused_total{reason="inactive"}` | learners the course paused after `INACTIVITY_PAUSE_DAYS` silent days: the daily churn |
 | `english_agent_llm_errors_total`, `english_agent_llm_cost_usd_total` | Claude outages and spend |
 | `english_agent_content_runs_total{outcome}`, `english_agent_reviews_total{verdict="revise"}`, `english_agent_review_issues_total{kind}` | failing content runs, how often and why the Critic sends steps back |
 | `english_agent_reflections_total{outcome="failed"}` | the Reflector failing (the previous reflection is kept) |
@@ -578,7 +584,8 @@ One learner's course:
 What is known about the learner:
 
 - `evidence` — one row per event that tells something about the learner (a quiz answer, a graded
-  sentence, an exam answer, a probe question, a question to the tutor, a missed day, a dispute).
+  sentence, an exam answer, the answer to a probe question, a question to the tutor, a day left
+  unanswered, a dispute).
   Every decision of an agent cites these ids, and code refuses a citation that does not exist.
 - `cards`, `review_logs` — FSRS-6 state per learner and item
   ([srs.py](src/english_agent/srs.py), the `fsrs` package with learning steps off).

@@ -4,7 +4,7 @@ Pure functions over the learner's fresh evidence, so the triggers are tested wit
 
 - `repeated_failure`: at least two wrong answers on a topic, and under 60 % right on it;
 - `suspected_gap`: at least two wrong answers on a topic with a prerequisite not known yet;
-- `returned`: the latest lesson came after a pause;
+- `returned`: the latest lesson came after a pause, or the learner answers again after days of silence;
 - `open_hypothesis`: a hypothesis is waiting for evidence.
 """
 
@@ -14,7 +14,7 @@ from collections.abc import Collection, Iterable
 from datetime import date, timedelta
 
 from english_agent.models.storage import EvidenceRecord
-from english_agent.policies import return_day
+from english_agent.policies import PAUSE_GAP, return_day
 from english_agent.topic_graph import TopicGraph
 
 MIN_WRONG = 2
@@ -43,7 +43,10 @@ def session_reasons(
 ) -> list[str]:
     """Why the learner's `day` needs the Mentor, in a stable order; empty when the rules can plan it."""
     answers: dict[str, list[bool]] = {}
+    silence = 0  # the longest run of unanswered days that ended in this evidence
     for row in evidence:
+        if row.kind == "missed_day":
+            silence = max(silence, int(row.payload.get("streak", 1)))
         correct = is_correct(row)
         if correct is not None and row.topic_id is not None:
             answers.setdefault(row.topic_id, []).append(correct)
@@ -58,7 +61,8 @@ def session_reasons(
         for prerequisite in graph.prerequisites(topic)
     ):
         reasons.append("suspected_gap")
-    if return_day(lesson_dates) == day - timedelta(days=1):
+    back_to_answering = silence >= PAUSE_GAP.days and bool(answers)
+    if return_day(lesson_dates) == day - timedelta(days=1) or back_to_answering:
         reasons.append("returned")
     if open_hypotheses:
         reasons.append("open_hypothesis")

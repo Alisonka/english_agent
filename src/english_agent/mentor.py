@@ -114,7 +114,7 @@ async def run_mentor_session(
         yesterday = await runtime.stores.plans.get(learner.id, day - timedelta(days=1))
         since = yesterday.committed_at if yesterday is not None and yesterday.committed_at else now - QUIET_SINCE
         fresh = await repos.evidence.since(learner.id, since)
-        if not fresh:
+        if all(row.kind == "missed_day" for row in fresh):  # nothing the learner did: no day to plan around
             return await _finish(repos, learner.id, day, None, "no_new_evidence")
         if settings.mentor_triggers == "events":
             reasons = await _reasons(runtime, repos, learner, fresh, day, now)

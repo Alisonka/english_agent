@@ -86,6 +86,7 @@ from english_agent.models.storage import (
     QuizPollRecord,
     QuizResult,
     SentStep,
+    SilentDay,
     TranslationAnswerRecord,
     core_item_key,
 )
@@ -297,6 +298,8 @@ class PracticeStore(Protocol):
     async def asked(self, learner_id: int, since: datetime) -> AskedHistory: ...
 
     async def wrong_quiz_items(self, lesson_id: int) -> set[int]: ...
+
+    async def silent_days(self, learner_id: int, before: date, *, limit: int) -> list[SilentDay]: ...
 
     async def errors_for_items(self, learner_id: int, item_ids: list[int]) -> list[ErrorRecord]: ...
 
@@ -2635,6 +2638,58 @@ class PracticeRepo:
                 for sentence in block.sentences:
                     history.sentences.setdefault(sentence.item_key, set()).add(sentence.task.ru)
         return history
+
+    async def silent_days(self, learner_id: int, before: date, *, limit: int) -> list[SilentDay]:
+        """The run of calendar days right before `before` whose practice got no answer, newest first.
+
+        The run ends at the first day that asked nothing (no lesson, a pause, an exam) or that the
+        learner answered at all: one quiz vote or a translation, right or wrong. At most `limit` days.
+        """
+        asked = (
+            select(PracticeDeliveryRow.id)
+            .where(
+                PracticeDeliveryRow.lesson_id == LessonRow.id,
+                PracticeDeliveryRow.kind.in_(("quiz", "translation")),
+                PracticeDeliveryRow.sent_at.is_not(None),
+            )
+            .exists()
+        )
+        voted = (
+            select(QuizAnswerRow.id)
+            .join(QuizPollRow, QuizPollRow.id == QuizAnswerRow.poll_id)
+            .join(PracticeDeliveryRow, PracticeDeliveryRow.id == QuizPollRow.delivery_id)
+            .where(PracticeDeliveryRow.lesson_id == LessonRow.id)
+            .exists()
+        )
+        translated = (
+            select(TranslationAnswerRow.id)
+            .join(PracticeDeliveryRow, PracticeDeliveryRow.id == TranslationAnswerRow.delivery_id)
+            .where(PracticeDeliveryRow.lesson_id == LessonRow.id)
+            .exists()
+        )
+        async with session_scope(self._sessions) as session:
+            rows = await session.execute(
+                select(
+                    LessonRow.lesson_date,
+                    LessonRow.id,
+                    LessonRow.topic_id,
+                    LessonRow.status,
+                    asked.label("asked"),
+                    or_(voted, translated).label("answered"),
+                ).where(
+                    LessonRow.learner_id == learner_id,
+                    LessonRow.lesson_date < before,
+                    LessonRow.lesson_date >= before - timedelta(days=limit),
+                )
+            )
+            days = {row.lesson_date: row for row in rows}
+        silent: list[SilentDay] = []
+        day = before - timedelta(days=1)
+        while len(silent) < limit and day in days and days[day].asked and not days[day].answered:
+            row = days[day]
+            silent.append(SilentDay(lesson_id=row.id, day=day, topic_id=row.topic_id if row.status == "sent" else None))
+            day -= timedelta(days=1)
+        return silent
 
     async def wrong_quiz_items(self, lesson_id: int) -> set[int]:
         """The items the learner answered wrong in this lesson's quiz."""

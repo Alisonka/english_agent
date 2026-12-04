@@ -305,6 +305,38 @@ async def test_poll_without_an_item_is_recorded_but_not_rated(sessions: SessionF
         assert (await session.scalar(select(ErrorRow))).item_id is None
 
 
+async def test_silent_days_are_the_unanswered_run_before_today(sessions: SessionFactory, lesson: Lesson) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    lessons, practice = LessonRepo(sessions), PracticeRepo(sessions, SCHEDULER)
+    days = [DAY + timedelta(days=offset) for offset in range(4)]
+    today = days[-1] + timedelta(days=1)
+    lesson_ids = []
+    for position, day in enumerate(days):
+        record = await lessons.record_sent(learner.id, day, lesson, [position], curriculum_version=1)
+        quiz = await practice.claim_delivery(record.id, "quiz", 1)
+        assert quiz is not None
+        await practice.add_poll(
+            quiz.id,
+            position=0,
+            telegram_poll_id=f"p{position}",
+            telegram_message_id=position,
+            item_id=None,
+            question=lesson.quiz[0],
+        )
+        await practice.mark_sent(quiz.id, [position])
+        lesson_ids.append(record.id)
+
+    silent = await practice.silent_days(learner.id, today, limit=7)
+    assert [(day.lesson_id, day.day, day.topic_id) for day in silent] == [
+        (lesson_ids[index], days[index], lesson.topic_id) for index in (3, 2, 1, 0)
+    ]
+    assert len(await practice.silent_days(learner.id, today, limit=2)) == 2  # never more than asked for
+
+    await practice.record_poll_answer("p1", "42", wrong_option(lesson, 0))  # a wrong vote is still an answer
+    assert [day.day for day in await practice.silent_days(learner.id, today, limit=7)] == [days[3], days[2]]
+    assert await practice.silent_days(learner.id, today + timedelta(days=1), limit=7) == []  # yesterday asked nothing
+
+
 async def test_the_quiz_of_a_day_without_a_step_promises_no_translation(
     sessions: SessionFactory, lesson: Lesson
 ) -> None:

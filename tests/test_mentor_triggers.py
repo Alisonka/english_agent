@@ -56,6 +56,15 @@ def test_a_return_and_an_open_hypothesis_call_a_session() -> None:
     assert reasons([], set(), open_hypotheses=1) == ["open_hypothesis"]
 
 
+def test_answering_again_after_days_of_silence_is_a_return() -> None:
+    def missed(streak: int) -> EvidenceRecord:
+        return answer("be_present", True, kind="missed_day", payload={"day": "2026-11-18", "streak": streak})
+
+    assert reasons([missed(3), answer("be_present", True)], {"be_present"}) == ["returned"]
+    assert reasons([missed(3)], {"be_present"}) == []  # still silent: there is no day to plan around
+    assert reasons([missed(1), answer("be_present", True)], {"be_present"}) == []  # one missed day is no pause
+
+
 def test_a_cancelled_answer_does_not_count() -> None:
     assert is_correct(answer("be_present", False, cancelled_at=AT)) is None
     translated = answer("be_present", False, kind="translation_sentence", payload={"verdict": "fixed"})

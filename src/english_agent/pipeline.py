@@ -38,14 +38,14 @@ from english_agent.day_plan import fallback_plan
 from english_agent.examiner import start_exam
 from english_agent.items import step_item_from
 from english_agent.logs import bind, configure_logging
-from english_agent.metrics import LESSONS_FAILED, LESSONS_SENT
+from english_agent.metrics import LEARNERS_PAUSED, LESSONS_FAILED, LESSONS_SENT
 from english_agent.models.cefr import CEFR_LEVELS, Cefr
 from english_agent.models.content_order import ContentBrief, brief_topic
 from english_agent.models.curriculum import Curriculum, CurriculumTopic, all_topics, load_curriculum
 from english_agent.models.plan import DayPlan, StepChoice
 from english_agent.models.schedule import local_now
 from english_agent.models.storage import ErrorRecord, ItemAccuracy, LearnerRecord, LessonContentRecord, LessonRecord
-from english_agent.policies import DEFAULT_QUIZ_SIZE, quiz_size_for
+from english_agent.policies import DEFAULT_QUIZ_SIZE, PAUSE_GAP, quiz_size_for
 from english_agent.practice import deliver_review_day
 from english_agent.profile import current_reflection, weak_points_for_topic
 from english_agent.progression import NextStep, TopicProgress, is_done, reteach_candidate, topic_progress
@@ -60,6 +60,10 @@ from english_agent.tracing import configure_tracing, get_tracer
 COURSE_FINISHED = "Курс завершён: все темы пройдены."
 LESSON_FAILED = "Урок «{title}» сегодня не получился. Пришлю его завтра."
 REVIEW_INSTEAD = "Новая тема ещё готовится, поэтому сегодня повторяем пройденное. Тема придёт завтра."
+INACTIVE_PAUSED = (
+    "От тебя давно нет ответов на задания, поэтому я ставлю уроки на паузу, чтобы не засыпать тебя "
+    "сообщениями. Захочешь продолжить с того же места — напиши /resume."
+)
 
 # Exit codes of one lesson run.
 OK, FAILED, USAGE, RETRY_LATER = 0, 1, 2, 75  # 75: EX_TEMPFAIL, the content is being written elsewhere
@@ -204,6 +208,9 @@ async def run_lesson_for_learner(
         span.set_attribute("lesson.cefr", level)
         curriculum = load_curriculum(level)
         now = now or datetime.now(UTC)
+        if topic_id is None and send and await _went_silent(runtime, learner, level, curriculum.version, today, now):
+            span.set_attribute("lesson.paused", "inactive")
+            return OK
 
         sent = await stores.lessons.sent_steps(learner.id, level)
         progress = topic_progress(sent)
@@ -327,6 +334,40 @@ async def run_lesson_for_learner(
         except SQLAlchemyError as error:
             log.warning("could not record the item for %s: %s", step.item_key, error)
         return OK
+
+
+async def _went_silent(
+    runtime: Runtime, learner: LearnerRecord, level: Cefr, curriculum_version: int, today: date, now: datetime
+) -> bool:
+    """Record the days the learner left unanswered; True when the silence is long enough to pause the lessons.
+
+    Each unanswered day is `missed_day` evidence carrying the length of the run it ends. After
+    INACTIVITY_PAUSE_DAYS such days in a row the course pauses itself and says how to come back, so
+    nobody is sent a step, a quiz and a task a day for weeks, and no topic is taught to someone who
+    is not there. Today's row is closed: the scheduler stops offering the day, and the count starts
+    anew after /resume.
+    """
+    stores, pause_after = runtime.stores, runtime.settings.inactivity_pause_days
+    silent = await stores.practice.silent_days(learner.id, today, limit=max(pause_after, PAUSE_GAP.days))
+    for position, missed in enumerate(silent):
+        await stores.evidence.record(
+            learner.id,
+            "missed_day",
+            source_ref=f"missed_day:{missed.lesson_id}",
+            topic_id=missed.topic_id,
+            payload={"day": missed.day.isoformat(), "streak": len(silent) - position},
+            at=now,
+        )
+    if not pause_after or len(silent) < pause_after:
+        return False
+    await stores.lessons.record_practice_day(
+        learner.id, today, day_type="paused", cefr=level, curriculum_version=curriculum_version
+    )
+    await stores.learners.set_paused(learner.telegram_chat_id, True)
+    LEARNERS_PAUSED.labels("inactive").inc()
+    log.info("no answer for %d days: the lessons are paused", len(silent))
+    await notify(runtime.sender, learner.telegram_chat_id, INACTIVE_PAUSED)
+    return True
 
 
 async def _review_instead(runtime: Runtime, learner: LearnerRecord, record: LessonRecord, now: datetime) -> bool:

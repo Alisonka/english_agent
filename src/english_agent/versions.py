@@ -47,7 +47,9 @@ SCHEMA_VERSIONS: dict[str, int] = {
     "lesson_content_record": 3,  # v2: payload_kind (lesson | topic); v3: run (the generation report)
     "item_record": 1,
     "error_record": 2,  # v2: cancelled_at (overturned by the Arbiter)
-    "evidence_record": 2,  # one learner event that agent decisions cite; v2: payload question_key and elo
+    # One learner event that agent decisions cite; v2: payload question_key and elo;
+    # v3: a missed_day's payload (day, streak: the run of unanswered days it ends).
+    "evidence_record": 3,
     # Mastery estimates (models/knowledge.py, english_agent/knowledge.py).
     "learner_ability": 1,
     "question_stat": 1,

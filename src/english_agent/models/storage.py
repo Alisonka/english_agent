@@ -397,6 +397,14 @@ class QuizPollRecord(BaseModel):
     created_at: datetime
 
 
+class SilentDay(BaseModel):
+    """A day whose practice went out and got no answer at all (`PracticeStore.silent_days`)."""
+
+    lesson_id: int
+    day: date
+    topic_id: str | None  # None for a day without a step
+
+
 class QuizResult(BaseModel):
     """What answering one poll changed; `results` is filled once every poll of the quiz is answered."""
 
