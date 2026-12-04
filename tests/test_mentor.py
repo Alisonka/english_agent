@@ -195,6 +195,17 @@ async def test_a_shadow_session_writes_nothing_but_its_trace(sessions: SessionFa
     assert await repos.memory.open_hypotheses(learner.id) == []
 
 
+async def test_malformed_tool_arguments_go_back_to_the_model(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, learner = await setup(sessions, lesson)
+    [cited] = await evidence_ids(repos, learner)
+    bad = {"action": "open", "statement_ru": "Гипотеза.", "evidence_ids": ["not-a-number"]}
+    llm = ScriptedLLM([turn(("hypothesis", bad)), turn(("commit_plan", review_day([cited])))])
+
+    assert await session(runtime, repos, learner, llm) == "committed"
+    refusal = [m for m in llm.transcripts[1] if m["role"] == "tool"][-1]["content"]
+    assert "bad arguments for hypothesis" in refusal
+
+
 async def test_a_day_is_planned_once_and_off_means_off(sessions: SessionFactory, lesson: Lesson) -> None:
     runtime, repos, learner = await setup(sessions, lesson)
     [cited] = await evidence_ids(repos, learner)
