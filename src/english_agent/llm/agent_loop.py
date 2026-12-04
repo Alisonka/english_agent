@@ -55,6 +55,7 @@ class Budget:
         self.max_calls, self.max_cost_usd = max_calls, max_cost_usd
         self.max_subagent_calls = max_subagent_calls
         self.calls, self.cost_usd, self.subagent_calls = 0, 0.0, 0
+        self.unpriced_model = False  # a call reported usage but has no price: the cost cap cannot be enforced
         self._subject, self._clock = subject, clock
         self._deadline = clock() + timeout_s if timeout_s is not None else None
         self._timeout_s = timeout_s
@@ -63,6 +64,8 @@ class Budget:
         """Raise before a model call that the budget no longer allows."""
         if self.calls >= self.max_calls:
             raise BudgetExceeded(f"{self._subject} used its {self.max_calls} model calls")
+        if self.unpriced_model:
+            raise BudgetExceeded(f"{self._subject} used a model with no price, so its cost cannot be capped")
         if self.cost_usd >= self.max_cost_usd:
             raise BudgetExceeded(f"{self._subject} spent its ${self.max_cost_usd:.2f}")
         if self._deadline is not None and self._clock() >= self._deadline:
@@ -70,6 +73,7 @@ class Budget:
 
     def charge(self, turn: AssistantTurn) -> float:
         """Count one finished model call; returns its cost (0 when the provider reported none)."""
+        self.unpriced_model = self.unpriced_model or (turn.usage is not None and turn.usage.cost_usd is None)
         cost = turn.usage.cost_usd if turn.usage is not None and turn.usage.cost_usd is not None else 0.0
         self.calls += 1
         self.cost_usd += cost
