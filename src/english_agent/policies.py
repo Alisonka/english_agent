@@ -3,15 +3,17 @@
 A violation is not a crash: it goes back to the Mentor as a tool result naming the rule and what is
 wrong, so it can fix the plan and commit again. The fallback policy's plans pass every rule by
 construction (tested). The dry-run shows a draft's consequences before it is committed: how many
-questions, the predicted success, the day's load in minutes.
+questions, and the day's load in minutes and messages.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from itertools import pairwise
 
-from english_agent.models.plan import STEP_DAYS, DayPlan
+from english_agent.models.plan import STEP_DAYS, DayPlan, StepChoice
 from english_agent.topic_graph import TopicGraph
 
 DEFAULT_QUIZ_SIZE = 5
@@ -21,6 +23,7 @@ MAX_DAY_MINUTES = 25
 MAX_DAY_MESSAGES = 10  # a full day: 5 polls, the summary, the step, a cheat sheet, the translation task
 EXAM_GAP = timedelta(days=7)
 EXAM_AFTER_RETURN = timedelta(days=3)
+PAUSE_GAP = timedelta(days=3)  # this long between two lessons counts as a pause
 MAX_EXPLANATION = 300
 # Load model for the dry-run: minutes per part of the day.
 STEP_MINUTES = 5.0
@@ -39,6 +42,20 @@ class Violation:
 
 
 @dataclass(frozen=True)
+class TaughtTopic:
+    """What the learner was sent of a topic: its step count and the main steps already taught."""
+
+    step_count: int
+    main_steps: frozenset[int]
+
+
+def return_day(lesson_dates: Iterable[date]) -> date | None:
+    """The day of the latest lesson that came after a pause; None when there was no pause."""
+    gaps = list(pairwise(sorted(set(lesson_dates))))
+    return next((later for earlier, later in reversed(gaps) if later - earlier >= PAUSE_GAP), None)
+
+
+@dataclass(frozen=True)
 class PolicyContext:
     """What the rules need to know about the learner and the content, gathered by code."""
 
@@ -51,7 +68,7 @@ class PolicyContext:
     invalid_evidence: tuple[int, ...] = ()  # cited ids that do not back a decision (from EvidenceRepo)
     last_exam_on: date | None = None
     returned_on: date | None = None  # the day the learner came back from a pause of 3+ days
-    question_chances: tuple[float, ...] = field(default_factory=tuple)  # predicted P of the day's questions
+    taught: Mapping[str, TaughtTopic] = field(default_factory=dict)  # topics in the learner's history
 
 
 def check_plan(plan: DayPlan, context: PolicyContext) -> list[Violation]:
@@ -72,6 +89,11 @@ def check_plan(plan: DayPlan, context: PolicyContext) -> list[Violation]:
     revisits = plan.day_type in ("reteach", "continue_topic")  # remedial and contrast topics are ordered ones
     if revisits and step is not None and step.topic_id not in context.studied_topics:
         found.append(Violation("not_studied", f"{plan.day_type} needs a topic already studied; {step.topic_id} is not"))
+
+    if step is not None:
+        found += _step_violations(plan.day_type, step, context)
+    if plan.fallback is not None and plan.fallback.step is not None:
+        found += _step_violations(plan.fallback.day_type, plan.fallback.step, context)
 
     quiz_size = plan.practice.quiz_size or DEFAULT_QUIZ_SIZE
     if context.due_reviews > 0 and quiz_size < min(MIN_QUIZ_WITH_DUE, context.due_reviews):
@@ -122,17 +144,35 @@ def check_plan(plan: DayPlan, context: PolicyContext) -> list[Violation]:
     return found
 
 
+def _step_violations(day_type: str, step: StepChoice, context: PolicyContext) -> list[Violation]:
+    """Whether the step exists for this learner and fits the day type."""
+    here = context.taught.get(step.topic_id)
+    if day_type == "new_topic":
+        if step.step_index != 1:
+            return [Violation("step", f"a new topic starts at step 1, not {step.step_index}")]
+        if here is not None:
+            return [Violation("step", f"{step.topic_id} is already started: plan continue_topic")]
+        return []
+    if here is None or day_type not in ("continue_topic", "reteach"):
+        return []
+    if step.step_index > here.step_count:
+        return [Violation("step", f"{step.topic_id} has {here.step_count} steps, not {step.step_index}")]
+    if day_type == "continue_topic" and step.step_index in here.main_steps:
+        return [Violation("step", f"step {step.step_index} of {step.topic_id} was already sent")]
+    if day_type == "reteach" and step.step_index not in here.main_steps:
+        return [Violation("step", f"step {step.step_index} of {step.topic_id} was not taught yet")]
+    return []
+
+
 @dataclass(frozen=True)
 class DryRun:
     questions: int
-    predicted_success: float | None  # mean predicted chance on the day's questions; None when unknown
     minutes: float
     messages: int
 
     def as_tool_result(self, violations: list[Violation]) -> dict[str, object]:
         return {
             "questions": self.questions,
-            "predicted_success": round(self.predicted_success, 2) if self.predicted_success is not None else None,
             "minutes": round(self.minutes, 1),
             "messages": self.messages,
             "violations": [violation.as_tool_result() for violation in violations],
@@ -149,7 +189,7 @@ def dry_run(plan: DayPlan, context: PolicyContext) -> DryRun:
     """What the draft would make of the day: questions, predicted success, load."""
     if plan.day_type == "exam":
         questions = 4 * len(plan.exam_topic_ids)
-        return DryRun(questions, _mean(context.question_chances), questions * EXAM_QUESTION_MINUTES, questions + 1)
+        return DryRun(questions, questions * EXAM_QUESTION_MINUTES, questions + 1)
     questions = quiz_size_for(plan.practice.quiz_size, light=plan.day_type == "light_day")
     minutes = questions * QUESTION_MINUTES
     messages = questions + 1  # the quiz polls and the summary
@@ -159,8 +199,4 @@ def dry_run(plan: DayPlan, context: PolicyContext) -> DryRun:
     if plan.step is not None:  # the translation task belongs to a day with a step
         minutes += TRANSLATION_MINUTES
         messages += 1
-    return DryRun(questions, _mean(context.question_chances), minutes, messages)
-
-
-def _mean(values: tuple[float, ...]) -> float | None:
-    return sum(values) / len(values) if values else None
+    return DryRun(questions, minutes, messages)

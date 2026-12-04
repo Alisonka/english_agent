@@ -43,11 +43,11 @@ from english_agent.models.content_order import ContentBrief
 from english_agent.models.curriculum import all_topics, load_curriculum
 from english_agent.models.exercise import ExerciseOrder
 from english_agent.models.mentor import Expectation, HypothesisStatus
-from english_agent.models.plan import DayPlan
+from english_agent.models.plan import DayPlan, StepChoice
 from english_agent.models.storage import LearnerRecord
 from english_agent.pipeline import Runtime
-from english_agent.policies import PolicyContext, check_plan, dry_run
-from english_agent.progression import topic_progress
+from english_agent.policies import PolicyContext, TaughtTopic, check_plan, dry_run, return_day
+from english_agent.progression import TopicProgress, is_done, topic_progress
 from english_agent.storage import (
     EvidenceRepo,
     InvalidCitationsError,
@@ -252,7 +252,7 @@ class _Session:
             case "content_status":
                 return await self._content_status(str(arguments.get("topic_id", "")))
             case "dry_run_plan":
-                plan = self._plan_from(arguments.get("plan"))
+                plan = await self._plan_from(arguments.get("plan"))
                 context = await self._policy_context(plan)
                 return dry_run(plan, context).as_tool_result(check_plan(plan, context))
             case "diagnose":
@@ -268,7 +268,7 @@ class _Session:
             case "hypothesis":
                 return await self._hypothesis(arguments)
             case "commit_plan":
-                plan = self._plan_from(arguments.get("plan"))
+                plan = await self._plan_from(arguments.get("plan"))
                 violations = check_plan(plan, await self._policy_context(plan))
                 if violations:
                     for violation in violations:
@@ -373,6 +373,13 @@ class _Session:
             ready_topics=frozenset(ready),
             invalid_evidence=tuple(invalid),
             last_exam_on=await stores.exams.last_exam_on(learner.id),
+            returned_on=return_day(step.lesson_date for step in sent),
+            taught={
+                topic: TaughtTopic(
+                    here.step_count, frozenset(row.step_index for row in here.sent if row.variant == "main")
+                )
+                for topic, here in topic_progress(sent).items()
+            },
         )
 
     # -- delegation and writes -------------------------------------------------------------
@@ -488,11 +495,11 @@ class _Session:
         except (InvalidCitationsError, ValueError) as error:
             raise ToolError(f"hypothesis refused: {error}") from error
 
-    def _plan_from(self, arguments: object) -> DayPlan:
+    async def _plan_from(self, arguments: object) -> DayPlan:
         if not isinstance(arguments, dict):
             raise ToolError("pass the plan as an object")
         try:
-            return DayPlan.model_validate(
+            plan = DayPlan.model_validate(
                 {
                     **arguments,
                     "learner_id": self.learner.id,
@@ -506,6 +513,8 @@ class _Session:
         except ValidationError as error:
             problems = json.dumps(error.errors(include_url=False)[:5], ensure_ascii=False, default=str)
             raise ToolError(f"the plan is not valid: {problems}") from error
+        sent = await self.runtime.stores.lessons.sent_steps(self.learner.id, self.learner.cefr)
+        return _with_owned_steps(plan, topic_progress(sent))
 
     async def maybe_fold_dossier(self, llm: ChatLLM) -> None:
         """Once a week, fold the journal into the dossier (one model call, on the session's budget)."""
@@ -522,6 +531,29 @@ class _Session:
             await memory.save_dossier(await write_dossier(llm, learner.id, entries, previous, self.now))
         except (LLMError, LLMWriteError) as error:
             log.warning("dossier for learner %s not written: %s", learner.id, error)
+
+
+def _with_owned_steps(plan: DayPlan, progress: dict[str, TopicProgress]) -> DayPlan:
+    """Code decides what a step's variant, pinned content and finished topic are; the model only names the step."""
+
+    def owned(choice: StepChoice, day_type: str) -> StepChoice:
+        here = progress.get(choice.topic_id)
+        leaving = progress.get(choice.leaving_topic_id) if choice.leaving_topic_id else None
+        return choice.model_copy(
+            update={
+                "variant": "alt" if day_type == "reteach" else "main",
+                "content_id": here.content_id if here is not None else None,
+                "leaving_topic_id": choice.leaving_topic_id if leaving is not None and is_done(leaving) else None,
+            }
+        )
+
+    changes: dict[str, Any] = {}
+    if plan.step is not None:
+        changes["step"] = owned(plan.step, plan.day_type)
+    if plan.fallback is not None and plan.fallback.step is not None:
+        branch = owned(plan.fallback.step, plan.fallback.day_type)
+        changes["fallback"] = plan.fallback.model_copy(update={"step": branch})
+    return plan.model_copy(update=changes)
 
 
 def _tools() -> list[dict[str, Any]]:
