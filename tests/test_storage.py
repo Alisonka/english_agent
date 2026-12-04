@@ -305,6 +305,32 @@ async def test_poll_without_an_item_is_recorded_but_not_rated(sessions: SessionF
         assert (await session.scalar(select(ErrorRow))).item_id is None
 
 
+async def test_the_quiz_of_a_day_without_a_step_promises_no_translation(
+    sessions: SessionFactory, lesson: Lesson
+) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    review = await LessonRepo(sessions).record_practice_day(
+        learner.id, DAY, day_type="review_day", cefr="A2", curriculum_version=1
+    )
+    practice = PracticeRepo(sessions, SCHEDULER)
+    delivery = await practice.claim_delivery(review.id, "quiz", 1)
+    assert delivery is not None
+    await practice.add_poll(
+        delivery.id, position=0, telegram_poll_id="p0", telegram_message_id=10, item_id=None, question=lesson.quiz[0]
+    )
+
+    result = await practice.record_poll_answer("p0", "42", [lesson.quiz[0].correct_option])
+
+    assert result is not None and result.completed and not result.translation_follows
+
+
+async def test_a_step_days_finished_quiz_promises_the_translation(sessions: SessionFactory, lesson: Lesson) -> None:
+    practice, _, _ = await _quiz_setup(sessions, lesson)
+    for position, question in enumerate(lesson.quiz):
+        result = await practice.record_poll_answer(f"p{position}", "42", [question.correct_option])
+    assert result is not None and result.completed and result.translation_follows
+
+
 async def test_a_probe_answer_is_evidence_of_its_own_kind(sessions: SessionFactory, lesson: Lesson) -> None:
     learner = await LearnerRepo(sessions).get_or_create("42", "A2")
     record = await LessonRepo(sessions).record_sent(learner.id, DAY, lesson, [1], curriculum_version=1)

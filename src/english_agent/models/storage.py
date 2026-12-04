@@ -404,6 +404,7 @@ class QuizResult(BaseModel):
     is_correct: bool
     completed: bool
     results: list[tuple[QuizQuestion, bool]] = Field(default_factory=list)
+    translation_follows: bool = True  # False for the quiz of a day without a step: no translation task comes
 
 
 class TranslationAnswerRecord(BaseModel):
