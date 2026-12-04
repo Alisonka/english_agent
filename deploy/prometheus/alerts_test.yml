@@ -1,0 +1,168 @@
+# Unit tests of alerts.yml:
+#   docker run --rm -v "$PWD/deploy/prometheus:/rules:ro" --entrypoint promtool prom/prometheus:v3.5.0 \
+#       test rules /rules/alerts_test.yml
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+
+tests:
+  - name: a healthy stack raises nothing
+    interval: 1m
+    input_series:
+      - series: 'up{job="english-agent", service="bot", instance="10.0.0.2:9100"}'
+        values: "1x30"
+      - series: 'up{job="english-agent", service="worker", instance="10.0.0.3:9100"}'
+        values: "1x30"
+      - series: 'up{job="english-agent", service="worker-delivery", instance="10.0.0.4:9100"}'
+        values: "1x30"
+      - series: 'up{job="english-agent", service="worker-interactive", instance="10.0.0.5:9100"}'
+        values: "1x30"
+      - series: 'english_agent_jobs_total{task="schedule_tick", outcome="ok", service="worker-interactive"}'
+        values: "0+1x30"
+      - series: 'english_agent_llm_cost_usd_total{model="claude-haiku-5-5"}'
+        values: "0+0.05x30"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ProcessDown
+      - eval_time: 30m
+        alertname: SchedulerStalled
+      - eval_time: 30m
+        alertname: ClaudeSpendHigh
+
+  - name: a tick that stopped is reported
+    interval: 1m
+    input_series:
+      - series: 'english_agent_jobs_total{task="schedule_tick", outcome="ok", service="worker-interactive"}'
+        values: "0+1x10 10x20" # ticks for ten minutes, then silence
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SchedulerStalled
+      - eval_time: 22m
+        alertname: SchedulerStalled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "No schedule_tick finished for 10 minutes"
+              description: "Lessons and practice are not going out: check the scheduler and worker-interactive."
+
+  - name: a tick that never ran is reported
+    interval: 1m
+    input_series:
+      - series: 'up{job="english-agent", service="bot", instance="10.0.0.2:9100"}'
+        values: "1x15"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: SchedulerStalled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "No schedule_tick finished for 10 minutes"
+              description: "Lessons and practice are not going out: check the scheduler and worker-interactive."
+
+  - name: a service without a replica and a replica that stopped answering are both down
+    interval: 1m
+    input_series:
+      - series: 'up{job="english-agent", service="bot", instance="10.0.0.2:9100"}'
+        values: "1x15"
+      - series: 'up{job="english-agent", service="worker", instance="10.0.0.3:9100"}'
+        values: "1x3 0x12"
+      - series: 'up{job="english-agent", service="worker-interactive", instance="10.0.0.5:9100"}'
+        values: "1x15"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ProcessDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: english-agent
+              service: worker
+              instance: 10.0.0.3:9100
+            exp_annotations:
+              summary: "worker is down"
+              description: "No /metrics answer from worker for 5 minutes."
+          - exp_labels:
+              severity: critical
+              job: english-agent
+              service: worker-delivery
+            exp_annotations:
+              summary: "worker-delivery is down"
+              description: "No /metrics answer from worker-delivery for 5 minutes."
+
+  - name: grades that wait a minute for a worker are reported, a busy delivery stream is not
+    interval: 1m
+    input_series:
+      # Every grade waited between 30 and 60 seconds.
+      - series: 'english_agent_job_wait_seconds_bucket{task="grade_translation", queue="english_agent:interactive", le="30"}'
+        values: "0x20"
+      - series: 'english_agent_job_wait_seconds_bucket{task="grade_translation", queue="english_agent:interactive", le="60"}'
+        values: "0+5x20"
+      - series: 'english_agent_job_wait_seconds_bucket{task="grade_translation", queue="english_agent:interactive", le="+Inf"}'
+        values: "0+5x20"
+      # Quizzes of a morning wave waited up to ten minutes: expected.
+      - series: 'english_agent_job_wait_seconds_bucket{task="deliver_practice", queue="english_agent:delivery", le="300"}'
+        values: "0+50x20"
+      - series: 'english_agent_job_wait_seconds_bucket{task="deliver_practice", queue="english_agent:delivery", le="600"}'
+        values: "0+100x20"
+      - series: 'english_agent_job_wait_seconds_bucket{task="deliver_practice", queue="english_agent:delivery", le="+Inf"}'
+        values: "0+100x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: InteractiveJobsWaiting
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "Interactive jobs wait 58.5s for a worker"
+              description: "Scale worker-interactive, or look for jobs that hold its slots."
+      - eval_time: 20m
+        alertname: DeliveryBacklog
+
+  - name: one learner day lost is reported at once
+    interval: 1m
+    input_series:
+      - series: 'english_agent_lessons_failed_total{final="true", service="worker-delivery"}'
+        values: "0x10 1x30"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: LessonsNotWritten
+      - eval_time: 15m
+        alertname: LessonsNotWritten
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "1 learner day(s) lost in the last hour: a topic could not be written"
+
+  - name: a day of spend above the threshold is reported
+    interval: 1h
+    input_series:
+      - series: 'english_agent_llm_cost_usd_total{model="claude-opus-5-5"}'
+        values: "0+8x30" # $8 an hour: $192 a day
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: ClaudeSpendHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Claude API spend is $192 over the last 24 hours"
+
+  - name: a Mentor that mostly falls back is reported
+    interval: 1h
+    input_series:
+      - series: 'english_agent_mentor_sessions_total{outcome="fallback"}'
+        values: "0+4x30"
+      - series: 'english_agent_mentor_sessions_total{outcome="committed"}'
+        values: "0+6x30"
+      - series: 'english_agent_mentor_sessions_total{outcome="no_trigger"}'
+        values: "0+90x30" # ordinary days are not sessions
+    alert_rule_test:
+      - eval_time: 27h
+        alertname: MentorMostlyFallingBack
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "40% of the Mentor's sessions ended without a plan"

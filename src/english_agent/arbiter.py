@@ -28,6 +28,7 @@ from english_agent.models.practice import TranslationGrade
 from english_agent.models.storage import GradingInput
 from english_agent.storage import Stores
 from english_agent.telegram.sender import Sender, TelegramError
+from english_agent.tracing import mark_learner
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +69,7 @@ async def arbitrate(stores: Stores, sender: Sender, arbiter: Grader, answer_id: 
     task = await stores.practice.for_arbitration(answer_id)
     if task is None or task.answer.grade is None:
         return "none"
+    mark_learner(task.answer.learner_id)
     independent = task.input.model_copy(update={"learner": None})  # the Arbiter does not see the notes
     second = await arbiter(independent, task.answer.answer_text)
     overturned = overturned_sentences(task.answer.grade, second)

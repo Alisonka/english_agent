@@ -7,6 +7,7 @@ fixture installs an in-memory exporter and every test reads/clears it.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import date
 
 import pytest
 from opentelemetry import trace
@@ -28,6 +29,7 @@ from english_agent.tracing import (
     configure_tracing,
     get_tracer,
     instrument_engine,
+    mark_learner,
     record_model_output,
 )
 from test_research_agent import (
@@ -204,3 +206,14 @@ async def test_database_queries_are_traced_on_the_installed_sqlalchemy(
         SQLAlchemyInstrumentor().uninstrument()
         await engine.dispose()
     assert "SELECT" in {span.name for span in spans.get_finished_spans()}
+
+
+def test_a_learners_trace_names_them_by_row_id_and_study_day(spans: InMemorySpanExporter) -> None:
+    with get_tracer().start_as_current_span("job.deliver_lesson"):
+        mark_learner(7, date(2026, 11, 6))
+    with get_tracer().start_as_current_span("job.refresh_profile"):
+        mark_learner(7)
+
+    by_name = _by_name(spans)
+    assert dict(by_name["job.deliver_lesson"].attributes or {}) == {"user.id": "7", "session.id": "7:2026-11-06"}
+    assert dict(by_name["job.refresh_profile"].attributes or {}) == {"user.id": "7"}

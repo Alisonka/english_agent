@@ -21,6 +21,12 @@ JOB_SECONDS = Histogram(
     ["task"],
     buckets=(0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1200),
 )
+JOB_WAIT_SECONDS = Histogram(
+    "english_agent_job_wait_seconds",
+    "Time a job waited in its stream before a worker started it",
+    ["task", "queue"],
+    buckets=(0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800),
+)
 LLM_TOKENS = Counter("english_agent_llm_tokens_total", "Claude API tokens", ["model", "kind"])
 LLM_COST = Counter("english_agent_llm_cost_usd_total", "Estimated Claude API cost in USD", ["model"])
 LLM_ERRORS = Counter("english_agent_llm_errors_total", "Claude API calls that failed after SDK retries", ["kind"])
@@ -32,6 +38,9 @@ TELEGRAM_FLOOD_WAIT = Counter(
 )
 LESSONS_SENT = Counter("english_agent_lessons_sent_total", "Lessons delivered to a learner", ["cefr"])
 LESSONS_FAILED = Counter("english_agent_lessons_failed_total", "Lesson attempts that failed", ["final"])
+# A labelled series appears on its first increment, and `increase()` cannot see a series born at 1:
+# the one an alert fires on at the first failure exists from the start, at zero.
+LESSONS_FAILED.labels("true")
 ALERTS = Counter("english_agent_alerts_total", "Operational alerts raised", ["kind"])
 CONTENT_RUNS = Counter("english_agent_content_runs_total", "Topic content runs, by outcome", ["outcome"])
 REVIEWS = Counter("english_agent_reviews_total", "Critic reviews, by artifact and verdict", ["artifact", "verdict"])

@@ -40,6 +40,7 @@ from english_agent.models.cefr import Cefr
 from english_agent.models.curriculum import load_curriculum
 from english_agent.pipeline import ensure_content, fallback_for_day, run_lesson_for_learner, write_ordered_content
 from english_agent.practice import deliver_practice_to
+from english_agent.tracing import mark_learner
 
 log = logging.getLogger(__name__)
 
@@ -54,9 +55,15 @@ LESSON_TIMEOUT_SECONDS = 25 * 60  # research + writing + sending; past this the 
 
 
 @asynccontextmanager
-async def _job(deps: WorkerDeps, key: str, **fields: object) -> AsyncIterator[None]:
-    """Log fields for the job's lines; the key is cleared whatever happens, so the next tick may retry."""
+async def _job(
+    deps: WorkerDeps, key: str, *, learner_id: int | None = None, day: date | None = None, **fields: object
+) -> AsyncIterator[None]:
+    """Log fields for the job's lines and the learner on its trace; the key is cleared whatever
+    happens, so the next tick may retry."""
     try:
+        if learner_id is not None:
+            mark_learner(learner_id, day)
+            fields["learner_id"] = learner_id
         with bind(job_key=key, **fields):
             yield
     finally:
@@ -97,7 +104,7 @@ async def schedule_tick(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> None:
 @broker.task(task_name="deliver_lesson", queue_name=DELIVERY_QUEUE)
 async def deliver_lesson(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> int:
     lesson_day = date.fromisoformat(day)
-    async with _job(deps, lesson_key(learner_id, lesson_day), learner_id=learner_id):
+    async with _job(deps, lesson_key(learner_id, lesson_day), learner_id=learner_id, day=lesson_day):
         learner = await deps.runtime.stores.learners.get_by_id(learner_id)
         if learner is None or not learner.receives_lessons:
             return 0
@@ -110,7 +117,7 @@ async def deliver_lesson(learner_id: int, day: str, deps: WorkerDeps = TaskiqDep
 async def plan_day(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> str:
     """The Mentor's session for one learner's `day` (or the fallback plan when it cannot plan)."""
     plan_for = date.fromisoformat(day)
-    async with _job(deps, mentor_key(learner_id, plan_for), learner_id=learner_id):
+    async with _job(deps, mentor_key(learner_id, plan_for), learner_id=learner_id, day=plan_for):
         runtime = deps.runtime
         learner = await runtime.stores.learners.get_by_id(learner_id)
         if learner is None or not learner.receives_lessons or deps.mentor is None:
@@ -148,7 +155,7 @@ async def plan_day(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(w
 @broker.task(task_name="deliver_practice", queue_name=DELIVERY_QUEUE)
 async def deliver_practice(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> str | None:
     lesson_day = date.fromisoformat(day)
-    async with _job(deps, practice_key(learner_id, lesson_day), learner_id=learner_id):
+    async with _job(deps, practice_key(learner_id, lesson_day), learner_id=learner_id, day=lesson_day):
         runtime = deps.runtime
         learner = await runtime.stores.learners.get_by_id(learner_id)
         if learner is None or not learner.receives_lessons:
@@ -183,6 +190,7 @@ async def answer_tutor_question(learner_id: int, text: str, deps: WorkerDeps = T
     runtime = deps.runtime
     tutor = make_tutor(runtime.settings, runtime.stores, runtime.sender, runtime.client)
     if tutor is not None:
+        mark_learner(learner_id)
         with bind(learner_id=learner_id):
             await tutor(learner_id, text)
 

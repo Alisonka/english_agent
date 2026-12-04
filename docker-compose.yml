@@ -7,19 +7,26 @@
 #   docker compose logs -f bot worker worker-delivery worker-interactive scheduler
 #   docker compose up -d --scale worker=2            # more content throughput (Claude rate limits permitting)
 #   open http://localhost:16686                      # the Jaeger UI
+#   docker compose --profile observability up -d     # + Prometheus, Alertmanager (to ADMIN_CHAT_ID), Grafana
 #
 # PostgreSQL holds every piece of state; Redis only the queue, de-duplication keys, the shared
 # Telegram rate budget and the sitemap cache, so it needs no backup.
+x-app-env: &app-env
+  DATABASE_URL: postgresql+psycopg://english_agent:${POSTGRES_PASSWORD}@postgres:5432/english_agent
+  REDIS_URL: redis://redis:6379/0
+  # Traces go to this stack's Jaeger. TRACES_ENDPOINT and TRACES_HEADERS in .env send them to another
+  # OTLP/HTTP backend instead, e.g. Langfuse: https://cloud.langfuse.com/api/public/otel with
+  # "Authorization=Basic <base64 of public-key:secret-key>".
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${TRACES_ENDPOINT:-http://jaeger:4318}
+  OTEL_EXPORTER_OTLP_HEADERS: ${TRACES_HEADERS:-}
+  LOG_FORMAT: json
+  METRICS_PORT: "9100" # /metrics on the compose network (not published); Prometheus scrapes it
+
 x-app: &app
   build: .
   image: english-agent:latest
   env_file: .env
-  environment:
-    DATABASE_URL: postgresql+psycopg://english_agent:${POSTGRES_PASSWORD}@postgres:5432/english_agent
-    REDIS_URL: redis://redis:6379/0
-    OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
-    LOG_FORMAT: json
-    METRICS_PORT: "9100" # /metrics on the compose network (not published): scrape bot:9100, worker:9100, ...
+  environment: *app-env
   restart: unless-stopped
   logging:
     driver: json-file
@@ -103,11 +110,7 @@ services:
       - --wait-tasks-timeout=240
       - --shutdown-timeout=250
     environment:
-      DATABASE_URL: postgresql+psycopg://english_agent:${POSTGRES_PASSWORD}@postgres:5432/english_agent
-      REDIS_URL: redis://redis:6379/0
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
-      LOG_FORMAT: json
-      METRICS_PORT: "9100"
+      <<: *app-env
       DB_POOL_SIZE: "10" # up to 16 jobs at once
       JOB_QUEUE: batch
     depends_on: *after-migrate
@@ -128,11 +131,7 @@ services:
       - --wait-tasks-timeout=240
       - --shutdown-timeout=250
     environment:
-      DATABASE_URL: postgresql+psycopg://english_agent:${POSTGRES_PASSWORD}@postgres:5432/english_agent
-      REDIS_URL: redis://redis:6379/0
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
-      LOG_FORMAT: json
-      METRICS_PORT: "9100"
+      <<: *app-env
       DB_POOL_SIZE: "10"
       JOB_QUEUE: delivery
     depends_on: *after-migrate
@@ -153,11 +152,7 @@ services:
       - --wait-tasks-timeout=120
       - --shutdown-timeout=130
     environment:
-      DATABASE_URL: postgresql+psycopg://english_agent:${POSTGRES_PASSWORD}@postgres:5432/english_agent
-      REDIS_URL: redis://redis:6379/0
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
-      LOG_FORMAT: json
-      METRICS_PORT: "9100"
+      <<: *app-env
       DB_POOL_SIZE: "10"
       JOB_QUEUE: interactive
     depends_on: *after-migrate
@@ -195,6 +190,64 @@ services:
       - MEMORY_MAX_TRACES=${JAEGER_MAX_TRACES:-50000}
     restart: unless-stopped
 
+  # --- the observability profile: docker compose --profile observability up -d -------------------
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["observability"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-30d}
+    volumes:
+      - ./deploy/prometheus:/etc/prometheus:ro # the scrape config and the alert rules
+      - promdata:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    profiles: ["observability"]
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      ADMIN_CHAT_ID: ${ADMIN_CHAT_ID:-}
+    # The config file holds no secret: the chat id and the token file are filled in here, at start.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$ADMIN_CHAT_ID" ]; then
+          echo "ADMIN_CHAT_ID is not set: alerts are only shown in Prometheus"
+          printf 'route: {receiver: none}\nreceivers: [{name: none}]\n' > /tmp/alertmanager.yml
+        else
+          printf %s "$$TELEGRAM_BOT_TOKEN" > /tmp/telegram_bot_token
+          sed "s/__ADMIN_CHAT_ID__/$$ADMIN_CHAT_ID/" /etc/alertmanager/alertmanager.yml > /tmp/alertmanager.yml
+        fi
+        exec /bin/alertmanager --config.file=/tmp/alertmanager.yml --storage.path=/alertmanager
+    volumes:
+      - ./deploy/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanagerdata:/alertmanager
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.2.1
+    profiles: ["observability"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin} # asked to change at the first login
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro # the Prometheus data source
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro # the "English Agent" dashboard
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    restart: unless-stopped
+
 volumes:
   pgdata:
   redisdata:
+  promdata:
+  alertmanagerdata:
+  grafanadata:
