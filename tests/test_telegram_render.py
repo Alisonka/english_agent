@@ -7,7 +7,13 @@ import pytest
 from conftest import lesson_payload
 from english_agent.models.lesson import Example, Lesson
 from english_agent.models.practice import TranslationGrade
-from english_agent.telegram.render import highlight, render_grade, render_quiz_summary, split_message
+from english_agent.telegram.render import (
+    highlight,
+    render_grade,
+    render_quiz_intro,
+    render_quiz_summary,
+    split_message,
+)
 
 _TAG = re.compile(r"<(/?)(b|i|s|code|a|blockquote)\b[^>]*>")
 
@@ -83,6 +89,29 @@ def test_quiz_summary_lists_only_the_wrong_answers() -> None:
     assert "Итог: 2/3" in text
     assert lesson.quiz[1].question in text and "There is milk in the fridge." in text
     assert lesson.quiz[0].question not in text
+
+
+def test_only_a_step_day_promises_the_evening_translation() -> None:
+    lesson = Lesson.model_validate(lesson_payload())
+    results = [(lesson.quiz[0], True)]
+    assert "Вечером будет перевод" in render_quiz_summary(results)
+    assert "Вечером будет перевод" not in render_quiz_summary(results, translation_follows=False)
+
+
+@pytest.mark.parametrize(
+    ("count", "noun"),
+    [
+        (1, "вопрос"),
+        (2, "вопроса"),
+        (4, "вопроса"),
+        (5, "вопросов"),
+        (11, "вопросов"),
+        (12, "вопросов"),
+        (21, "вопрос"),
+    ],
+)
+def test_the_quiz_intro_counts_its_questions_in_russian(count: int, noun: str) -> None:
+    assert render_quiz_intro("there is", count).endswith(f"· {count} {noun}")
 
 
 def test_grade_shows_fixes_and_escapes_learner_text() -> None:

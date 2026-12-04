@@ -98,18 +98,29 @@ def _split(text: str, limit: int, separators: tuple[str, ...]) -> list[str]:
 _VERDICT_MARKS = {"correct": "✅", "fixed": "✏️", "missing": "➖"}
 
 
-def render_quiz_intro(title_en: str, count: int) -> str:
-    return f"🧠 <b>Проверь себя:</b> {_e(title_en)} · {count} вопроса"
+def plural_ru(count: int, one: str, few: str, many: str) -> str:
+    """The Russian noun form for a number: 1 вопрос, 3 вопроса, 5 вопросов (11-14 take the last)."""
+    if count % 10 == 1 and count % 100 != 11:
+        return one
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return few
+    return many
 
 
-def render_quiz_summary(results: list[tuple[QuizQuestion, bool]]) -> str:
+def render_quiz_intro(title: str, count: int) -> str:
+    return f"🧠 <b>Проверь себя:</b> {_e(title)} · {count} {plural_ru(count, 'вопрос', 'вопроса', 'вопросов')}"
+
+
+def render_quiz_summary(results: list[tuple[QuizQuestion, bool]], *, translation_follows: bool = True) -> str:
+    """The quiz's result; only a step day promises the evening translation task."""
     correct = sum(ok for _, ok in results)
     lines = [f"<b>Итог: {correct}/{len(results)}</b> {'🎉' if correct == len(results) else '✅'}"]
     for question, ok in results:
         if not ok:
             answer = question.options[question.correct_option]
             lines.append(f"❌ {_e(question.question)}\n→ <b>{_e(answer)}</b>")
-    lines.append("Вечером будет перевод на эту тему.")
+    if translation_follows:
+        lines.append("Вечером будет перевод на эту тему.")
     return PARAGRAPH.join(lines)
 
 

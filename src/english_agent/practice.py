@@ -55,6 +55,7 @@ from english_agent.tracing import get_tracer
 from english_agent.versions import SCHEMA_VERSIONS, build_provenance
 
 TRANSLATION_PLACEHOLDER = "1. … 2. … 3. …"
+REVIEW_TITLE = "Повторение"  # the quiz of a day without a step has no step title to carry
 ASKED_WINDOW = timedelta(days=60)  # questions asked within this long are kept for later days
 _EXTRA_LOOKUPS = 5  # past its slots, how many more planned items to try when one has no bank
 
@@ -113,11 +114,11 @@ async def _send_quiz(
     practice: PracticeStore,
     delivery_id: int,
     chat_id: str,
-    title_en: str,
+    title: str,
     block: PracticeBlock,
     rng: random.Random,
 ) -> list[int]:
-    message_ids = [await sender.send_text(chat_id, render_quiz_intro(title_en, len(block.questions)))]
+    message_ids = [await sender.send_text(chat_id, render_quiz_intro(title, len(block.questions)))]
     for position, chosen in enumerate(block.questions):
         question = shuffle_options(chosen.question, rng)
         message_id, poll_id = await sender.send_poll(
@@ -403,7 +404,7 @@ async def deliver_review_day(
     message_ids: list[int] = []
     if intro:
         message_ids.append(await sender.send_text(chat_id, html.escape(intro, quote=False)))
-    message_ids += await _send_quiz(sender, stores.practice, delivery.id, chat_id, "Review", block, rng)
+    message_ids += await _send_quiz(sender, stores.practice, delivery.id, chat_id, REVIEW_TITLE, block, rng)
     await stores.practice.mark_sent(delivery.id, message_ids)
     return len(block.questions)
 

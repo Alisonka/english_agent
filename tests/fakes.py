@@ -748,11 +748,13 @@ class FakePractice:
         if delivery.completed_at is not None or len(answered) < delivery.item_count:
             return QuizResult(learner_id=learner.id, is_correct=is_correct, completed=False)
         self.deliveries[delivery.id] = delivery.model_copy(update={"completed_at": datetime.now(UTC)})
+        day = next((row for row in self._lessons.rows.values() if row.id == delivery.lesson_id), None)
         return QuizResult(
             learner_id=learner.id,
             is_correct=is_correct,
             completed=True,
             results=[(p.question, self.poll_answers[(p.id, telegram_chat_id)]) for p in answered],
+            translation_follows=day is not None and day.status == "sent",
         )
 
     async def asked(self, learner_id: int, since: datetime) -> AskedHistory:

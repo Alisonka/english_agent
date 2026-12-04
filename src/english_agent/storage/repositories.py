@@ -2490,11 +2490,14 @@ class PracticeRepo:
             if delivery.completed_at is not None or len(answered) < delivery.item_count:
                 return QuizResult(learner_id=learner.id, is_correct=is_correct, completed=False)
             delivery.completed_at = now
+            # A day without a step (reviews, an exam) is a "skipped" row: its quiz is the day's only practice.
+            day_status = await session.scalar(select(LessonRow.status).where(LessonRow.id == delivery.lesson_id))
             return QuizResult(
                 learner_id=learner.id,
                 is_correct=is_correct,
                 completed=True,
                 results=[(QuizQuestion.model_validate(payload), correct) for payload, correct in answered],
+                translation_follows=day_status == "sent",
             )
 
     async def open_translation(self, telegram_chat_id: str) -> OpenTranslationTask | None:
