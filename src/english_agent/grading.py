@@ -48,7 +48,7 @@ def make_grader(settings: Settings, client: AsyncAnthropic | None = None) -> Gra
 
 
 def dispute_keyboard(answer_id: int) -> InlineKeyboardMarkup:
-    button = InlineKeyboardButton(text="Не согласна с оценкой", callback_data=f"{DISPUTE_PREFIX}{answer_id}")
+    button = InlineKeyboardButton(text="Оспорить оценку", callback_data=f"{DISPUTE_PREFIX}{answer_id}")
     return InlineKeyboardMarkup(inline_keyboard=[[button]])
 
 
