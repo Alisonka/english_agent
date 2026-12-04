@@ -327,8 +327,9 @@ a topic. The learner is `TELEGRAM_CHAT_ID` unless `--chat` names another one.
 `--no-send` without `--topic` previews the topic of a course day instead, counted
 from `CURRICULUM_START_DATE` (`--date YYYY-MM-DD` picks the day). After the last
 topic the learner hears "курс завершён" once and stops getting lessons until they
-pick another level; a failed lesson is reported to the chat without error details
-(those go to the log).
+pick another level. A topic that could not be written does not cost the learner the
+day: they get a review quiz from their own cards, and only a learner with nothing to
+review yet is told the lesson failed (without error details: those go to the log).
 
 Sending needs PostgreSQL (`DATABASE_URL`): every sent lesson is recorded in the
 `lessons` table, one per learner per day, and a run for a day whose lesson is
@@ -422,8 +423,8 @@ at least once, and every job may run twice):
 | A translation grade | the answer row while `pending`, `grading_attempts` | regraded after 15 minutes, up to 3 attempts; then the learner is asked to send it again |
 
 A failed lesson send (a Telegram outage) is retried after 2, 4, 8 … minutes up to
-`JOB_MAX_ATTEMPTS`; a lesson that could not be written is skipped for the day and its
-topic comes the next day. Each process keeps its own limits: `LLM_MAX_CONCURRENCY`
+`JOB_MAX_ATTEMPTS`; a lesson that could not be written becomes a review quiz for the day
+and its topic comes the next day. Each process keeps its own limits: `LLM_MAX_CONCURRENCY`
 Claude requests in flight with SDK retries and a timeout, `DB_POOL_SIZE` +
 `DB_MAX_OVERFLOW` connections; the Telegram budget (`TELEGRAM_GLOBAL_RATE_PER_SECOND`,
 `TELEGRAM_CHAT_RATE_PER_SECOND`) is shared through Redis, and a 429 is waited out and
@@ -487,7 +488,7 @@ chat (with the bot's token; without `ADMIN_CHAT_ID` the alerts are only shown in
 | `SchedulerStalled` | no `schedule_tick` finished for 10 minutes |
 | `InteractiveJobsWaiting` | gradings, tutor answers or the tick wait more than 30 s for a worker (p95) |
 | `DeliveryBacklog` | lessons and practice wait more than 30 minutes for a worker (p95) |
-| `JobsFailing`, `LessonsNotWritten` | a job failed more than 5 times in 15 minutes; a learner lost a day to an unwritten topic |
+| `JobsFailing`, `LessonsNotWritten` | a job failed more than 5 times in 15 minutes; a learner got reviews instead of a topic that could not be written |
 | `ClaudeErrors`, `ClaudeSpendHigh` | more than 20 failed calls in 15 minutes; more than $150 in 24 hours (set it to your scale) |
 | `TelegramFloodControl` | more than 2 minutes waited on Telegram's 429 in 10 minutes |
 | `MentorMostlyFallingBack` | more than 30 % of the Mentor's sessions ended without a plan |

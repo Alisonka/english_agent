@@ -349,11 +349,14 @@ async def deliver_review_day(
     *,
     size: int,
     intro: str = "",
+    explain_empty: bool = True,
     rng: random.Random | None = None,
 ) -> int:
     """The quiz of a day without a step, from the learner's own cards; how many questions went out.
 
-    `record` is the day's row (`LessonStore.record_practice_day`): the block is claimed on it, once.
+    `record` is the day's row (`LessonStore.record_practice_day`, or a step day closed without its
+    step): the block is claimed on it, once. `intro` opens the quiz; with nothing to ask it is
+    sent alone unless `explain_empty` is off.
     """
     rng = rng or random.Random()
     cards = await stores.cards.memory(learner.id, now)
@@ -385,7 +388,7 @@ async def deliver_review_day(
     block = await _with_probes(stores, learner, directive, assemble_review_quiz(picks, size, asked=asked, rng=rng))
     chat_id = learner.telegram_chat_id
     if not block.questions:
-        if intro:
+        if intro and explain_empty:
             await sender.send_text(chat_id, html.escape(intro, quote=False))
         return 0
     provenance = build_provenance(component="planner", schema_version=SCHEMA_VERSIONS["practice_block"])

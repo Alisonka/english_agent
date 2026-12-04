@@ -63,12 +63,12 @@ groups:
           summary: "{{ $labels.task }} failed {{ $value | printf \"%.0f\" }} times in 15 minutes"
 
       - alert: LessonsNotWritten
-        # final="true": the topic could not be written, so the learner got no lesson that day.
+        # final="true": the topic could not be written, so the learner got reviews (or nothing) instead.
         expr: sum(increase(english_agent_lessons_failed_total{final="true"}[1h])) > 0
         labels:
           severity: warning
         annotations:
-          summary: "{{ $value | printf \"%.0f\" }} learner day(s) lost in the last hour: a topic could not be written"
+          summary: "{{ $value | printf \"%.0f\" }} learner day(s) without the planned step in the last hour: a topic could not be written"
 
       - alert: ClaudeErrors
         expr: sum(increase(english_agent_llm_errors_total[15m])) > 20

@@ -44,8 +44,8 @@ from english_agent.models.content_order import ContentBrief, brief_topic
 from english_agent.models.curriculum import Curriculum, CurriculumTopic, all_topics, load_curriculum
 from english_agent.models.plan import DayPlan, StepChoice
 from english_agent.models.schedule import local_now
-from english_agent.models.storage import ErrorRecord, ItemAccuracy, LearnerRecord, LessonContentRecord
-from english_agent.policies import quiz_size_for
+from english_agent.models.storage import ErrorRecord, ItemAccuracy, LearnerRecord, LessonContentRecord, LessonRecord
+from english_agent.policies import DEFAULT_QUIZ_SIZE, quiz_size_for
 from english_agent.practice import deliver_review_day
 from english_agent.profile import current_reflection, weak_points_for_topic
 from english_agent.progression import NextStep, TopicProgress, is_done, reteach_candidate, topic_progress
@@ -59,6 +59,7 @@ from english_agent.tracing import configure_tracing, get_tracer
 
 COURSE_FINISHED = "Курс завершён: все темы пройдены."
 LESSON_FAILED = "Урок «{title}» сегодня не получился. Пришлю его завтра."
+REVIEW_INSTEAD = "Новая тема ещё готовится, поэтому сегодня повторяем пройденное. Тема придёт завтра."
 
 # Exit codes of one lesson run.
 OK, FAILED, USAGE, RETRY_LATER = 0, 1, 2, 75  # 75: EX_TEMPFAIL, the content is being written elsewhere
@@ -279,12 +280,13 @@ async def run_lesson_for_learner(
             reason = content.error or "the topic could not be written"
             log.error("topic %s failed: %s", topic.id, reason)
             span.set_status(Status(StatusCode.ERROR, reason))
-            await stores.lessons.fail(row.id, reason, final=True)  # the topic comes again tomorrow
+            closed = await stores.lessons.fail(row.id, reason, final=True)  # the topic comes again tomorrow
             LESSONS_FAILED.labels("true").inc()
             if runtime.alerts is not None:
                 run = f"\n{content.run.summary()}" if content.run is not None else ""
                 await runtime.alerts.alert("topic not written", f"{topic.id} ({level}): {reason}{run}")
-            if send:
+            # The learner's day is not lost with the topic: a planned day falls back to reviews.
+            if send and not (topic_id is None and await _review_instead(runtime, learner, closed, now)):
                 await notify(sender, chat_id, LESSON_FAILED.format(title=topic.title_ru))
             return FAILED
 
@@ -325,6 +327,33 @@ async def run_lesson_for_learner(
         except SQLAlchemyError as error:
             log.warning("could not record the item for %s: %s", step.item_key, error)
         return OK
+
+
+async def _review_instead(runtime: Runtime, learner: LearnerRecord, record: LessonRecord, now: datetime) -> bool:
+    """A review quiz from the learner's own cards on a day whose topic could not be written.
+
+    False when nothing went out (a first day has nothing to review, or Telegram refused it): the
+    caller then tells the learner the lesson failed.
+    """
+    try:
+        asked = await deliver_review_day(
+            runtime.sender,
+            runtime.stores,
+            learner,
+            record,
+            now,
+            size=DEFAULT_QUIZ_SIZE,
+            intro=REVIEW_INSTEAD,
+            explain_empty=False,
+        )
+    except TelegramForbiddenError as error:
+        log.info("chat blocked the bot, deactivating: %s", error)
+        await runtime.stores.learners.deactivate(learner.telegram_chat_id, "blocked")
+        return True  # nobody to tell
+    except TelegramError as error:
+        log.error("telegram error on the review instead of the lesson: %s", error)
+        return False
+    return asked > 0
 
 
 def _says_why(plan: DayPlan) -> bool:

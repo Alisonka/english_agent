@@ -8,7 +8,7 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
-from aiogram.methods import SendMessage
+from aiogram.methods import SendMessage, SendPoll
 from sqlalchemy.exc import SQLAlchemyError
 
 from conftest import topic_content_payload
@@ -25,6 +25,7 @@ from english_agent.models.run import RunReport
 from english_agent.models.storage import LearnerRecord
 from english_agent.models.topic import TopicContent
 from english_agent.session_runner import TopicSession
+from english_agent.srs import GOOD
 from english_agent.storage import Stores, open_stores
 from english_agent.telegram import Sender, make_bot
 from fakes import FakeExams, FakeKnowledge, FakeLearners, FakeLessons, fake_contents, fake_items, fake_stores
@@ -665,6 +666,34 @@ async def test_content_being_written_elsewhere_is_retried_on_the_next_tick(
     await fake_contents(stores).finish(record.id, topic_content(topic))
     assert await run_tick(stores, msk(9, 1), settings) == 1
     assert generated == [] and len(sent) == 1
+
+
+async def test_an_unwritten_topic_becomes_a_review_of_what_the_learner_knows(
+    run_tick: Tick, monkeypatch: pytest.MonkeyPatch, telegram: FakeTelegram, sent: Sent
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    written: list[str] = []
+
+    async def fake_generate(topic: Any, settings: Any, **kwargs: Any) -> TopicSession:
+        written.append(topic.id)
+        return session(topic_content(topic.id) if len(written) == 1 else None)  # the second topic fails
+
+    monkeypatch.setattr(pipeline, "run_topic_session", fake_generate)
+    await run_tick(stores, msk(9, 0))  # the first topic, step 1
+    item = await fake_items(stores).get_by_key(f"{written[0]}:singular")
+    assert item is not None
+    await stores.cards.review(learner.id, item.id, GOOD, msk(10), source="quiz", source_ref="quiz_answer:1")
+    await run_tick(stores, msk(9, 0, START + timedelta(days=1)))  # step 2: the topic is finished
+
+    third = START + timedelta(days=2)
+    await run_tick(stores, msk(9, 0, third))
+
+    assert lessons.rows[(learner.id, third)].status == "skipped"  # the topic comes again tomorrow
+    texts = [message["text"] for message in sent]
+    assert texts[-2] == pipeline.REVIEW_INSTEAD and "Проверь себя" in texts[-1]  # the reason, then the quiz
+    assert not any("не получился" in text for text in texts)
+    assert telegram.of(SendPoll)  # questions on the step the learner has a card for
 
 
 async def test_a_topic_whose_every_attempt_failed_is_skipped(
