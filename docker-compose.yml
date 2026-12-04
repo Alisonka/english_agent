@@ -19,6 +19,9 @@ x-app-env: &app-env
   # "Authorization=Basic <base64 of public-key:secret-key>".
   OTEL_EXPORTER_OTLP_ENDPOINT: ${TRACES_ENDPOINT:-http://jaeger:4318}
   OTEL_EXPORTER_OTLP_HEADERS: ${TRACES_HEADERS:-}
+  # Routine traces (the minute tick, a day's sends, bot updates) are kept one in ten: unsampled, they
+  # push the traces of model work, which are always kept, out of the backend. 1 keeps them all.
+  TRACES_SAMPLE_RATIO: ${TRACES_SAMPLE_RATIO:-0.1}
   LOG_FORMAT: json
   METRICS_PORT: "9100" # /metrics on the compose network (not published); Prometheus scrapes it
 

@@ -15,18 +15,26 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
+from contextvars import ContextVar
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from opentelemetry import trace
+from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from opentelemetry.instrumentation.redis import RedisInstrumentor
 from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 from opentelemetry.sdk.resources import SERVICE_NAME, SERVICE_VERSION, Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import Span as SdkSpan
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased, Sampler, SamplingResult, TraceIdRatioBased
+from opentelemetry.trace import Link, SpanKind
+from opentelemetry.trace.span import TraceState
+from opentelemetry.util.types import Attributes
 
 from english_agent import __version__
 
@@ -40,8 +48,26 @@ if TYPE_CHECKING:
 
 TRACER_NAME = "english_agent"
 
-# Cap captured content so one span event cannot balloon the trace.
+# Cap captured content so one span cannot balloon the trace.
 _MAX_CONTENT_CHARS = 8000
+_MAX_MESSAGE_CHARS = 2000  # per message of a captured prompt
+
+# Roots that call no model and come by the thousand: the minute tick, the day's sends, the content
+# look-ahead, the Mentor's bookkeeping, every Telegram update. They are sampled; model work is kept.
+ROUTINE_ROOTS = frozenset(
+    {
+        "job.schedule_tick",
+        "job.deliver_lesson",
+        "job.deliver_practice",
+        "job.prewarm_content",
+        "job.mentor_maintenance",
+        "bot.update",
+    }
+)
+_OWN_ROOTS = ("job.", "bot.", "pipeline.", "topic.", "research.", "mentor.")
+
+# The learner (and study day) the current job works for: copied onto every span the job starts.
+_LEARNER: ContextVar[dict[str, str] | None] = ContextVar("trace_learner", default=None)
 
 # The Telegram Bot API embeds the bot token in the URL path (/bot<token>/method).
 # That must never reach a span attribute, so we scrub it from any captured URL.
@@ -54,34 +80,91 @@ def get_tracer() -> trace.Tracer:
 
 
 def mark_learner(learner_id: int, day: date | None = None) -> None:
-    """Name the learner, and their study day, on the current trace.
+    """Name the learner, and their study day, on the current span and on every span started after it.
 
     `user.id` and `session.id` are the attributes trace backends group by (Langfuse shows them as
-    the user and the session). The id is the learner's row id: a pseudonym, never the chat or a name.
+    the user and the session): on each `llm.chat` span they give cost and latency per learner and
+    per study day. The id is the learner's row id: a pseudonym, never the chat or a name.
     """
-    span = trace.get_current_span()
-    span.set_attribute("user.id", str(learner_id))
+    attributes = {"user.id": str(learner_id)}
     if day is not None:
-        span.set_attribute("session.id", f"{learner_id}:{day.isoformat()}")
+        attributes["session.id"] = f"{learner_id}:{day.isoformat()}"
+    _LEARNER.set(attributes)
+    trace.get_current_span().set_attributes(attributes)
 
 
-def record_model_output(span: Span, content: str | None, tool_calls: list[dict[str, Any]]) -> None:
-    """Attach what the model generated to the current `llm.chat` span.
+def forget_learner() -> None:
+    """A new job starts: no learner is named until it names its own."""
+    _LEARNER.set(None)
 
-    Records only the model's own output - its text and tool-call arguments (which is
-    where the research notes and the finished lesson live) - never the prompt or the
-    fetched page text. A no-op when the span is not recording (i.e. tracing is off),
-    so it costs nothing unless an OTLP endpoint is configured.
+
+class LearnerAttributes(SpanProcessor):
+    """Copies the learner named by `mark_learner` onto each span that starts in the same job."""
+
+    def on_start(self, span: SdkSpan, parent_context: Context | None = None) -> None:
+        attributes = _LEARNER.get()
+        if attributes:
+            span.set_attributes(attributes)
+
+
+class RoutineSampler(Sampler):
+    """Which traces are kept, decided at the root: every one of model work, a share of the routine ones.
+
+    Routine is `ROUTINE_ROOTS` and whatever starts outside a job or an update (a worker polling
+    Redis, the bot polling Telegram). At 2000 learners those are tens of thousands of traces a day
+    that say the same thing; unsampled, they push the traces worth reading out of the backend.
+    """
+
+    def __init__(self, ratio: float) -> None:
+        self._routine = TraceIdRatioBased(ratio)
+
+    def should_sample(
+        self,
+        parent_context: Context | None,
+        trace_id: int,
+        name: str,
+        kind: SpanKind | None = None,
+        attributes: Attributes = None,
+        links: Sequence[Link] | None = None,
+        trace_state: TraceState | None = None,
+    ) -> SamplingResult:
+        routine = name in ROUTINE_ROOTS or not name.startswith(_OWN_ROOTS)
+        sampler: Sampler = self._routine if routine else ALWAYS_ON
+        return sampler.should_sample(parent_context, trace_id, name, kind, attributes, links, trace_state)
+
+    def get_description(self) -> str:
+        return f"RoutineSampler({self._routine.rate})"
+
+
+def _capped(value: Any) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    return text[:_MAX_CONTENT_CHARS]
+
+
+def record_model_input(span: Span, messages: list[dict[str, Any]]) -> None:
+    """Attach what was sent to the model (the transcript without the system prompt) as `gen_ai.prompt`.
+
+    Opt-in (TRACE_LLM_INPUT): a prompt carries the learner's own sentences and whole fetched pages.
+    The system prompt is not repeated: its fingerprint is on the span.
     """
     if not span.is_recording():
         return
-    span.add_event(
-        "gen_ai.content.completion",
-        {
-            "gen_ai.completion.text": (content or "")[:_MAX_CONTENT_CHARS],
-            "gen_ai.completion.tool_calls": json.dumps(tool_calls, ensure_ascii=False)[:_MAX_CONTENT_CHARS],
-        },
-    )
+    sent = [
+        {"role": message["role"], "content": _capped(message["content"])[:_MAX_MESSAGE_CHARS]} for message in messages
+    ]
+    span.set_attribute("gen_ai.prompt", _capped(sent))
+
+
+def record_model_output(span: Span, content: str | None, tool_calls: list[dict[str, Any]]) -> None:
+    """Attach what the model generated to the current `llm.chat` span as `gen_ai.completion`.
+
+    Its text and tool-call arguments (which is where the research notes and the finished lesson
+    live), in the attribute GenAI trace backends read as the call's output. A no-op when the span
+    is not recording (i.e. tracing is off), so it costs nothing unless an OTLP endpoint is configured.
+    """
+    if not span.is_recording():
+        return
+    span.set_attribute("gen_ai.completion", _capped({"text": content or "", "tool_calls": tool_calls}))
 
 
 def _redact(url: str) -> str:
@@ -133,7 +216,8 @@ def configure_tracing(settings: Settings) -> TracerProvider | None:
         return None
 
     resource = Resource.create({SERVICE_NAME: "english-agent", SERVICE_VERSION: __version__})
-    provider = TracerProvider(resource=resource)
+    provider = TracerProvider(resource=resource, sampler=ParentBased(RoutineSampler(settings.traces_sample_ratio)))
+    provider.add_span_processor(LearnerAttributes())
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{endpoint.rstrip('/')}/v1/traces")))
     trace.set_tracer_provider(provider)
 

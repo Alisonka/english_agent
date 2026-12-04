@@ -1,6 +1,10 @@
-"""One middleware for every job: a trace span (continuing the enqueuer's trace), log fields,
-metrics (how long it waited for a worker, how long it ran, how it ended), and an alert when a job
-fails for good (no retry left, or not retryable)."""
+"""One middleware for every job: a trace of its own (linked to the code that enqueued it), log
+fields, metrics (how long it waited for a worker, how long it ran, how it ended), and an alert when
+a job fails for good (no retry left, or not retryable).
+
+A job is the root of its trace, not a child of the enqueuer's: one tick enqueues the sends of every
+learner due that minute, and as children they would all land in the tick's trace. A span link keeps
+the way back to the enqueuer."""
 
 from __future__ import annotations
 
@@ -11,14 +15,14 @@ from typing import Any
 from opentelemetry import context as otel_context
 from opentelemetry import propagate, trace
 from opentelemetry.context import Context
-from opentelemetry.trace import Span, SpanKind, Status, StatusCode
+from opentelemetry.trace import Link, Span, SpanKind, Status, StatusCode
 from taskiq import TaskiqMessage, TaskiqMiddleware, TaskiqResult
 
 from english_agent.logs import pop, push
 from english_agent.metrics import JOB_SECONDS, JOB_WAIT_SECONDS, JOBS
-from english_agent.tracing import get_tracer
+from english_agent.tracing import forget_learner, get_tracer
 
-_TRACE_LABEL = "otel"  # W3C trace context of the code that enqueued the job
+_TRACE_LABEL = "otel"  # W3C trace context of the code that enqueued the job: the job's span links to it
 _ENQUEUED_LABEL = "enqueued_at"  # wall-clock time of the enqueue; every process shares the host's clock
 
 
@@ -42,8 +46,12 @@ class JobMiddleware(TaskiqMiddleware):
             queue = str(message.labels.get("queue_name", ""))
             JOB_WAIT_SECONDS.labels(message.task_name, queue).observe(max(0.0, time.time() - enqueued))
         carrier = message.labels.get(_TRACE_LABEL)
-        parent = propagate.extract(carrier) if isinstance(carrier, dict) else None
-        span = get_tracer().start_span(f"job.{message.task_name}", context=parent, kind=SpanKind.CONSUMER)
+        origin = trace.get_current_span(propagate.extract(carrier)).get_span_context() if carrier else None
+        links = [Link(origin)] if origin is not None and origin.is_valid else []
+        forget_learner()
+        span = get_tracer().start_span(
+            f"job.{message.task_name}", context=Context(), kind=SpanKind.CONSUMER, links=links
+        )
         span.set_attribute("job.id", message.task_id)
         span.set_attribute("job.retries", int(message.labels.get("_retries", 0)))
         attached = otel_context.attach(trace.set_span_in_context(span))

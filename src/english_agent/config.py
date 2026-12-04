@@ -148,6 +148,12 @@ class Settings(BaseSettings):
     # Jaeger). Empty = tracing disabled; spans become no-ops. Uses the standard
     # OTEL_EXPORTER_OTLP_ENDPOINT env var name.
     otel_exporter_otlp_endpoint: str = ""
+    # The share of routine traces kept (the minute tick, the day's sends, bot updates): 1.0 keeps
+    # them all, 0.1 one in ten. Traces of model work are always kept.
+    traces_sample_ratio: float = Field(default=1.0, ge=0, le=1)
+    # Put what was sent to the model on `llm.chat` spans too, not only what it answered. Off by
+    # default: a prompt carries the learner's own sentences and whole fetched pages.
+    trace_llm_input: bool = False
 
     @field_validator("curriculum_start_date", mode="before")
     @classmethod

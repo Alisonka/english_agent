@@ -44,7 +44,8 @@ from english_agent.config import Settings
 from english_agent.llm.base import AssistantTurn, LLMRejected, LLMStopped, LLMUnavailable, ToolCall, Usage
 from english_agent.llm.pricing import estimate_cost_usd
 from english_agent.metrics import LLM_COST, LLM_ERRORS, LLM_TOKENS
-from english_agent.tracing import get_tracer, record_model_output
+from english_agent.tracing import get_tracer, record_model_input, record_model_output
+from english_agent.versions import fingerprint_text
 
 _CONNECT_TIMEOUT_SECONDS = 10.0
 _UNUSABLE_STOP_REASONS = frozenset({"max_tokens", "refusal"})  # a cut-off tool call must never be executed
@@ -178,12 +179,18 @@ class AnthropicLLM:
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], tool_choice: Any = "auto"
     ) -> AssistantTurn:
         system, converted = to_anthropic_messages(messages)
-        # Attributes follow OTel GenAI semantic conventions. Prompt/response *text*
-        # is intentionally omitted (size and privacy); only shapes and counts.
+        # Attributes follow the OTel GenAI semantic conventions (and what Langfuse maps from them).
+        # The answer is recorded; what was sent only with TRACE_LLM_INPUT (size and privacy).
         with get_tracer().start_as_current_span("llm.chat") as span:
+            span.set_attribute("gen_ai.operation.name", "chat")
             span.set_attribute("gen_ai.system", "anthropic")
             span.set_attribute("gen_ai.request.model", self.model)
             span.set_attribute("gen_ai.request.max_tokens", self.max_tokens)
+            if system and span.is_recording():
+                # The same fingerprint as in the stored output's provenance: groups calls by prompt version.
+                span.set_attribute("english_agent.prompt_fingerprint", fingerprint_text(system))
+            if self._settings.trace_llm_input:
+                record_model_input(span, [message for message in messages if message["role"] != "system"])
             extra: dict[str, Any] = {}
             if self.effort is not None:
                 span.set_attribute("gen_ai.request.effort", self.effort)
@@ -234,7 +241,7 @@ class AnthropicLLM:
                 )
                 if cost is not None:
                     LLM_COST.labels(self.model).inc(cost)
-                    span.set_attribute("gen_ai.usage.cost_usd", round(cost, 6))
+                    span.set_attribute("gen_ai.usage.cost", round(cost, 6))  # USD
                 reported = Usage(
                     input_tokens=usage.input_tokens,
                     output_tokens=usage.output_tokens,
