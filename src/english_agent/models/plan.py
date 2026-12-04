@@ -33,11 +33,10 @@ PlanState = Literal["pending", "running", "committed", "fallback"]
 
 
 class PracticeDirective(BaseModel):
-    """How the day's practice leans: focus items, probe questions, target difficulty, size."""
+    """How the day's practice leans: focus items, probe questions, size. Practice delivery executes all three."""
 
     focus_item_keys: list[str] = Field(default_factory=list, max_length=10)
     probe_question_keys: list[str] = Field(default_factory=list, max_length=5)
-    target_success: float | None = Field(default=None, ge=0.3, le=0.95)  # predicted chance per question
     quiz_size: int | None = Field(default=None, ge=1, le=12)
 
 

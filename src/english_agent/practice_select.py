@@ -137,10 +137,12 @@ def assemble_quiz(
     *,
     asked: AskedHistory | None = None,
     rng: random.Random | None = None,
+    size: int | None = None,
 ) -> PracticeBlock:
     """Two questions on today's step and one per planned pick, at least `DAILY_QUIZ_SIZE` in all.
 
     A short plan (a first topic without reviews) is filled from today's bank, then from the picks'.
+    `size` (the day plan's) replaces that total: the quiz is filled up to it or cut down to it.
     """
     history = asked.questions if asked is not None else {}
     rng = rng or random.Random()
@@ -155,7 +157,7 @@ def assemble_quiz(
     chosen = take(0, TODAY_QUESTIONS)
     for index in range(1, len(sources)):
         chosen += take(index, 1)
-    target = max(DAILY_QUIZ_SIZE, len(chosen))
+    target = size if size is not None else max(DAILY_QUIZ_SIZE, len(chosen))
     while len(chosen) < target:
         before = len(chosen)
         for index in range(len(sources)):
@@ -163,7 +165,7 @@ def assemble_quiz(
                 chosen += take(index, 1)
         if len(chosen) == before:
             break
-    return PracticeBlock(kind="quiz", questions=chosen)
+    return PracticeBlock(kind="quiz", questions=chosen[:target])
 
 
 def assemble_review_quiz(

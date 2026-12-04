@@ -52,7 +52,7 @@ SCHEMA_VERSIONS: dict[str, int] = {
     "learner_ability": 1,
     "question_stat": 1,
     # The day plan (models/plan.py) and its stored record.
-    "day_plan": 1,
+    "day_plan": 2,  # v2: practice.target_success removed (nothing executed it)
     # A remedial or contrast lesson the Mentor ordered (models/content_order.py).
     "content_brief": 1,
     "content_order": 1,
