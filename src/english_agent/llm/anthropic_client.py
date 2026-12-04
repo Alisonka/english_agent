@@ -17,10 +17,16 @@ SDK retries 408/409/429/5xx/overloaded and connection errors `LLM_MAX_RETRIES`
 times with backoff. What still fails is raised as `LLMUnavailable` (retry the
 job later) or `LLMRejected` (do not). A per-event-loop semaphore keeps at most
 `LLM_MAX_CONCURRENCY` requests of the process in flight, so a burst of lessons
-or grades queues here instead of tripping the account's rate limit. Top-level
-prompt caching marks the last block of every request, so the research loop,
-which resends the whole transcript (fetched pages included) on every step,
-reads the earlier steps from the cache.
+or grades queues here instead of tripping the account's rate limit.
+
+Prompt caching has two breakpoints. The system prompt carries an explicit one:
+tools and system are the same for every call of a stage, so a grade, a review
+or a Mentor session reads them from the cache another learner's call wrote.
+A request that continues a conversation (a tool loop's next step, a retry with
+feedback) also gets the top-level automatic breakpoint on its last block, so
+the transcript it resends (fetched pages included) is read from the cache. A
+first request ends in text no later request repeats: marking it would pay the
+cache-write price for nothing.
 """
 
 from __future__ import annotations
@@ -95,6 +101,14 @@ def to_anthropic_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dic
     return system, out
 
 
+_EPHEMERAL = {"type": "ephemeral"}  # the 5-minute cache: calls of one stage come in bursts
+
+
+def cached_system(system: str) -> list[dict[str, Any]]:
+    """The system prompt as a block that ends the cached shared prefix (tools render before it)."""
+    return [{"type": "text", "text": system, "cache_control": _EPHEMERAL}]
+
+
 def to_anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
@@ -108,7 +122,14 @@ def to_anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 # Models that answer a forced `tool_choice` ("any" / "tool") with HTTP 400. They get "auto" instead;
 # the system prompt names the tool, and `submit_model` asks again if a turn comes back without it.
-_NO_FORCED_TOOL_CHOICE = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-mythos-5-1")
+_NO_FORCED_TOOL_CHOICE = (
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+)
 
 
 def supports_forced_tool_choice(model: str) -> bool:
@@ -167,19 +188,21 @@ class AnthropicLLM:
             if self.effort is not None:
                 span.set_attribute("gen_ai.request.effort", self.effort)
                 extra["output_config"] = {"effort": self.effort}
+            if system:
+                extra["system"] = cached_system(system)
+            if len(converted) > 1:  # a continued conversation: cache the transcript it resends
+                extra["cache_control"] = _EPHEMERAL
             gate = self._gate or llm_gate(self._settings)
             try:
                 async with gate:
                     response = await self._client.messages.create(  # type: ignore[call-overload]
                         model=self.model,
                         max_tokens=self.max_tokens,
-                        system=system,
                         messages=converted,
                         tools=to_anthropic_tools(tools),
                         tool_choice=to_anthropic_tool_choice(
                             tool_choice, forced_allowed=supports_forced_tool_choice(self.model)
                         ),
-                        cache_control={"type": "ephemeral"},
                         **extra,
                     )
             except anthropic.APIError as error:

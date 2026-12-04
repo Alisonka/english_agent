@@ -113,10 +113,34 @@ async def test_no_effort_keeps_the_model_default() -> None:
     assert "output_config" not in messages.kwargs
 
 
-async def test_every_request_marks_the_prompt_for_caching() -> None:
+async def test_the_system_prompt_ends_the_cached_shared_prefix() -> None:
     llm, messages = _llm(None)
-    await llm.chat([{"role": "user", "content": "hi"}], [])
+    await llm.chat([{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], [])
+    assert messages.kwargs["system"] == [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}]
+
+
+async def test_a_first_request_does_not_pay_to_cache_its_unique_tail() -> None:
+    llm, messages = _llm(None)
+    await llm.chat([{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], [])
+    assert "cache_control" not in messages.kwargs
+
+
+async def test_a_continued_conversation_caches_the_transcript_it_resends() -> None:
+    llm, messages = _llm(None)
+    turn = AssistantTurn(content=None, tool_calls=[ToolCall(id="c1", name="search_site", arguments={})])
+    transcript = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "topic"},
+        turn.to_message(),
+        {"role": "tool", "tool_call_id": "c1", "content": "[]"},
+    ]
+    await llm.chat(transcript, [])
     assert messages.kwargs["cache_control"] == {"type": "ephemeral"}
+
+
+def test_newer_models_reject_a_forced_tool_too() -> None:
+    assert not supports_forced_tool_choice("claude-fable-5-2")
+    assert not supports_forced_tool_choice("claude-opus-5-5")
 
 
 def _http_llm(handler: Any, **settings: Any) -> AnthropicLLM:
