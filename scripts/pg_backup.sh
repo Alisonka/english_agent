@@ -15,9 +15,11 @@ keep="${BACKUP_KEEP:-14}"
 
 mkdir -p "$backup_dir"
 target="$backup_dir/english_agent-$(date -u +%Y%m%dT%H%M%SZ).dump"
-# Write to a temp name first so a failed dump never counts as one of the kept backups.
+# Write to a temp name first so a failed dump never counts as one of the kept backups, and remove
+# what a failed run leaves behind: the rotation below only knows finished dumps.
+trap 'rm -f "$target.partial"' EXIT
 docker compose exec -T postgres pg_dump -U english_agent -d english_agent -Fc > "$target.partial"
-# A dump whose contents cannot be listed cannot be restored: it must not push out a good one.
+# An archive whose table of contents cannot be read cannot be restored: it must not push out a good one.
 docker compose exec -T postgres pg_restore --list < "$target.partial" > /dev/null
 mv "$target.partial" "$target"
 
