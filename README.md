@@ -304,7 +304,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `CACHE_DIR` | no | `.cache` | Where sitemaps are cached on disk |
 | `LLM_TIMEOUT_SECONDS` | no | `120` | Timeout of one Claude API request |
 | `LLM_MAX_RETRIES` | no | `4` | Retries of a Claude API request on 429, 5xx and overloaded, with backoff |
-| `LLM_MAX_CONCURRENCY` | no | `3` | Claude API requests one process keeps in flight |
+| `LLM_MAX_CONCURRENCY` | no | `3` (compose: `8` in `worker-interactive`, `INTERACTIVE_LLM_CONCURRENCY`) | Claude API requests one process keeps in flight |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | no | `5` / `5` | PostgreSQL connections per process, kept open / extra under load |
 | `REDIS_URL` | for the bot and the workers | – | Redis for the job queue, de-duplication and rate limits, e.g. `redis://localhost:6379/0` |
 | `TELEGRAM_GLOBAL_RATE_PER_SECOND` | no | `25` | Outgoing Telegram messages per second, all chats together |

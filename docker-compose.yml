@@ -158,6 +158,9 @@ services:
       <<: *app-env
       DB_POOL_SIZE: "10"
       JOB_QUEUE: interactive
+      # A learner waits for each of these calls: an evening of translations must not queue three at a
+      # time. Past the account's rate limit the SDK backs off and retries, so a higher number is safe.
+      LLM_MAX_CONCURRENCY: ${INTERACTIVE_LLM_CONCURRENCY:-8}
     depends_on: *after-migrate
     healthcheck: *heartbeat
     stop_grace_period: 3m
