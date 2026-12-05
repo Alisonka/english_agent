@@ -10,7 +10,7 @@ import pytest
 
 from english_agent.config import Settings
 from english_agent.models.storage import LearnerRecord, LessonState, LessonStatus, PracticeKind
-from english_agent.planning import lesson_due, practice_due, retry_backoff
+from english_agent.planning import lesson_due, lesson_still_comes_today, practice_due, retry_backoff
 
 START = date(2026, 11, 1)
 MSK = ZoneInfo("Europe/Moscow")
@@ -112,6 +112,15 @@ def test_no_lesson_before_the_start_nor_while_paused_or_inactive(changes: dict[s
 
 def sent(at_: datetime) -> LessonState:
     return state("sent", sent_at=at_)
+
+
+def test_a_resumed_learner_still_gets_todays_lesson_while_the_day_is_open() -> None:
+    assert lesson_still_comes_today(learner(), None, at(7, 0), settings())  # before the send time
+    assert lesson_still_comes_today(learner(), None, at(11, 0), settings())  # inside the catch-up window
+    assert not lesson_still_comes_today(learner(), None, at(15, 0), settings())  # the window has passed
+    assert not lesson_still_comes_today(learner(), state("sent"), at(9, 30), settings())
+    assert not lesson_still_comes_today(learner(), state("skipped"), at(9, 5), settings())  # e.g. paused this morning
+    assert lesson_still_comes_today(learner(), state("failed"), at(9, 30), settings())  # a retry is still due
 
 
 def test_quiz_may_be_due_once_its_delay_after_the_lesson_has_passed() -> None:

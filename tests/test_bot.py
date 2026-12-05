@@ -9,9 +9,18 @@ import pytest
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 
 from conftest import lesson_payload
+from english_agent.bot import handlers
 from english_agent.bot.app import build_dispatcher
 from english_agent.bot.deps import BotDeps
-from english_agent.bot.handlers import DISPUTED, NO_PLAN_YET, parse_interests
+from english_agent.bot.handlers import (
+    DISPUTED,
+    NEXT_LESSON_SOON,
+    NEXT_LESSON_TODAY,
+    NEXT_LESSON_TOMORROW,
+    NO_PLAN_YET,
+    RESUMED,
+    parse_interests,
+)
 from english_agent.config import Settings
 from english_agent.grading import Grader, grade_answer, refresh_profile_safely
 from english_agent.models.curriculum import load_curriculum
@@ -257,6 +266,31 @@ async def test_pause_and_resume() -> None:
     assert not bot.learners.by_chat["42"].receives_lessons
     await bot.text("/resume")
     assert bot.learners.by_chat["42"].receives_lessons
+
+
+async def test_resume_says_when_the_next_lesson_comes(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime(2026, 11, 6, 6, 30, tzinfo=UTC)  # 09:30 in Moscow
+
+    monkeypatch.setattr(handlers, "datetime", Clock)
+    bot = Harness()
+    student = bot.learners.started("42", date(2026, 11, 1))  # lessons at 09:00: the send window is open
+
+    await bot.text("/resume")
+    assert bot.telegram.texts[-1] == RESUMED + NEXT_LESSON_SOON
+
+    await bot.text("/time 12:00")
+    await bot.text("/resume")
+    assert bot.telegram.texts[-1] == RESUMED + NEXT_LESSON_TODAY.format(at=time(12, 0))
+
+    # The morning the course paused a silent learner closed the day: resuming brings tomorrow's lesson.
+    await bot.stores.lessons.record_practice_day(
+        student.id, date(2026, 11, 6), day_type="paused", cefr="A2", curriculum_version=1
+    )
+    await bot.text("/resume")
+    assert bot.telegram.texts[-1] == RESUMED + NEXT_LESSON_TOMORROW.format(at=time(12, 0))
 
 
 async def test_status_shows_the_settings() -> None:
