@@ -7,7 +7,8 @@ claimed and is not retried (a duplicate quiz is worse than a missing one).
 
 What a block asks besides today's step is the Planner's choice (`planner.py`) from the learner's
 own cards: due reviews, weak items, what went wrong in the morning's quiz; questions asked in the
-last `ASKED_WINDOW` are avoided while a bank has others.
+last `ASKED_WINDOW` are avoided while a bank has others, and among the rest a quiz takes the ones
+whose difficulty suits this learner's ability (`_chances`).
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from english_agent.config import Settings
 from english_agent.items import core_item_from_lesson, step_item_from
+from english_agent.knowledge import probability, question_key, start_ability, start_difficulty, topic_meta
 from english_agent.logs import bind
 from english_agent.models.plan import PracticeDirective
 from english_agent.models.practice import QuizQuestion
@@ -39,7 +41,9 @@ from english_agent.models.storage import (
 from english_agent.planner import Candidate, Pick, plan_quiz, plan_translation
 from english_agent.practice_select import (
     TODAY_QUESTIONS,
+    Chance,
     StepBank,
+    TaggedQuestion,
     assemble_quiz,
     assemble_review_quiz,
     assemble_translation,
@@ -248,6 +252,29 @@ async def _day(stores: Stores, learner: LearnerRecord, record: LessonRecord, now
     )
 
 
+async def _chances(stores: Stores, learner: LearnerRecord, banks: list[StepBank]) -> Chance:
+    """How likely this learner is to answer each question of `banks` right.
+
+    P = logistic(ability + the topic's tag offsets - the question's difficulty): the ability every
+    graded answer moves, and the difficulty calibrated on every learner who met the question (the
+    Critic's estimate or the topic's level until then). Selection aims it at `TARGET_SUCCESS`.
+    """
+    ability = await stores.knowledge.ability(learner.id)
+    overall = ability.overall if ability is not None else start_ability(learner.cefr)
+    offsets = ability.tags if ability is not None else {}
+    keys = {question_key(q.item_key, q.question.question) for bank in banks for q in bank.questions}
+    stats = await stores.knowledge.questions(sorted(keys))
+
+    def chance(tagged: TaggedQuestion) -> float:
+        meta = topic_meta(tagged.item_key.partition(":")[0])
+        stat = stats.get(question_key(tagged.item_key, tagged.question.question))
+        difficulty = stat.difficulty if stat is not None else start_difficulty(meta, "quiz")
+        tags = [offsets[tag] for tag in (meta.tags if meta is not None else ()) if tag in offsets]
+        return probability(overall, tags, difficulty)
+
+    return chance
+
+
 async def _banks_for(
     stores: Stores,
     learner: LearnerRecord,
@@ -308,7 +335,8 @@ async def deliver_practice_for(
             slots = min(len(plan.reviews), room - len(picks))
         chosen = await _banks_for(stores, learner, day, picks, len(picks), lambda bank: bool(bank.own_questions))
         chosen += await _banks_for(stores, learner, day, plan.reviews, slots, lambda bank: bool(bank.own_questions))
-        assembled = assemble_quiz(today_bank, chosen, asked=asked, rng=rng, size=directive.quiz_size)
+        chance = await _chances(stores, learner, [today_bank, *(bank for _, bank in chosen)])
+        assembled = assemble_quiz(today_bank, chosen, asked=asked, rng=rng, size=directive.quiz_size, chance=chance)
         block = await _with_probes(stores, learner, directive, assembled)
         item_count = len(block.questions)
     else:
@@ -386,7 +414,9 @@ async def deliver_review_day(
         if bank is not None and bank.own_questions:
             picks.append((pick, bank))
     asked = await stores.practice.asked(learner.id, now - ASKED_WINDOW)
-    block = await _with_probes(stores, learner, directive, assemble_review_quiz(picks, size, asked=asked, rng=rng))
+    chance = await _chances(stores, learner, [bank for _, bank in picks])
+    quiz = assemble_review_quiz(picks, size, asked=asked, rng=rng, chance=chance)
+    block = await _with_probes(stores, learner, directive, quiz)
     chat_id = learner.telegram_chat_id
     if not block.questions:
         if intro and explain_empty:
