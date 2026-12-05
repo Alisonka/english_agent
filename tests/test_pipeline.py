@@ -700,10 +700,9 @@ async def test_content_being_written_elsewhere_is_retried_on_the_next_tick(
     assert generated == [] and len(sent) == 1
 
 
-async def test_an_unwritten_topic_becomes_a_review_of_what_the_learner_knows(
-    run_tick: Tick, monkeypatch: pytest.MonkeyPatch, telegram: FakeTelegram, sent: Sent
-) -> None:
-    stores, learners, lessons = fake_stores()
+async def _day_three_without_its_topic(run_tick: Tick, monkeypatch: pytest.MonkeyPatch) -> tuple[Stores, date]:
+    """A learner with one finished topic and a card on it, on the morning the next topic fails to write."""
+    stores, learners, _ = fake_stores()
     learner = started(learners)
     written: list[str] = []
 
@@ -717,15 +716,37 @@ async def test_an_unwritten_topic_becomes_a_review_of_what_the_learner_knows(
     assert item is not None
     await stores.cards.review(learner.id, item.id, GOOD, msk(10), source="quiz", source_ref="quiz_answer:1")
     await run_tick(stores, msk(9, 0, START + timedelta(days=1)))  # step 2: the topic is finished
+    return stores, START + timedelta(days=2)
 
-    third = START + timedelta(days=2)
+
+async def test_an_unwritten_topic_becomes_a_review_of_what_the_learner_knows(
+    run_tick: Tick, monkeypatch: pytest.MonkeyPatch, telegram: FakeTelegram, sent: Sent
+) -> None:
+    stores, third = await _day_three_without_its_topic(run_tick, monkeypatch)
+
     await run_tick(stores, msk(9, 0, third))
 
-    assert lessons.rows[(learner.id, third)].status == "skipped"  # the topic comes again tomorrow
+    [state] = (await stores.lessons.states([(1, third)])).values()
+    assert state.status == "skipped"  # the topic comes again tomorrow
     texts = [message["text"] for message in sent]
     assert texts[-2] == pipeline.REVIEW_INSTEAD and "Проверь себя" in texts[-1]  # the reason, then the quiz
     assert not any("не получился" in text for text in texts)
     assert telegram.of(SendPoll)  # questions on the step the learner has a card for
+
+
+async def test_a_review_cut_short_by_telegram_is_not_followed_by_a_failure_notice(
+    run_tick: Tick, monkeypatch: pytest.MonkeyPatch, telegram: FakeTelegram, sent: Sent
+) -> None:
+    stores, third = await _day_three_without_its_topic(run_tick, monkeypatch)
+    telegram.fail = lambda method: (
+        (500, {"error_code": 500, "description": "oops"}) if isinstance(method, SendPoll) else None
+    )
+
+    await run_tick(stores, msk(9, 0, third))
+
+    texts = [message["text"] for message in sent]
+    assert pipeline.REVIEW_INSTEAD in texts  # the review had begun when Telegram failed
+    assert not any("не получился" in text for text in texts)  # so "the lesson failed" would only confuse
 
 
 async def test_a_topic_whose_every_attempt_failed_is_skipped(

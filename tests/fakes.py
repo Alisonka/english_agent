@@ -16,7 +16,7 @@ from english_agent.models.plan import DayPlan, DayPlanRecord
 from english_agent.models.practice import QuizQuestion, TranslationGrade
 from english_agent.models.profile import LearnerProfile
 from english_agent.models.run import RunReport
-from english_agent.models.schedule import LearnerSchedule
+from english_agent.models.schedule import LearnerSchedule, local_today
 from english_agent.models.storage import (
     AskedHistory,
     CardMemory,
@@ -737,12 +737,16 @@ class FakePractice:
             return QuizResult(learner_id=learner.id, is_correct=is_correct, completed=False)
         self.deliveries[delivery.id] = delivery.model_copy(update={"completed_at": datetime.now(UTC)})
         day = next((row for row in self._lessons.rows.values() if row.id == delivery.lesson_id), None)
+        translated = any(
+            d.lesson_id == delivery.lesson_id and d.kind == "translation" for d in self.deliveries.values()
+        )
+        still_today = day is not None and day.lesson_date == local_today(learner.timezone, datetime.now(UTC))
         return QuizResult(
             learner_id=learner.id,
             is_correct=is_correct,
             completed=True,
             results=[(p.question, self.poll_answers[(p.id, telegram_chat_id)]) for p in answered],
-            translation_follows=day is not None and day.status == "sent",
+            translation_follows=day is not None and day.status == "sent" and not translated and still_today,
         )
 
     async def silent_days(self, learner_id: int, before: date, *, limit: int) -> list[SilentDay]:

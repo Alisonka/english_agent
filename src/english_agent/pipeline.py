@@ -383,7 +383,8 @@ async def _review_instead(runtime: Runtime, learner: LearnerRecord, record: Less
         return True  # nobody to tell
     except TelegramError as error:
         log.error("telegram error on the review instead of the lesson: %s", error)
-        return False
+        # Cut short after its quiz was claimed, part of it may be in the chat: no "lesson failed" on top.
+        return await runtime.stores.practice.delivery(record.id, "quiz") is not None
     return asked > 0
 
 
