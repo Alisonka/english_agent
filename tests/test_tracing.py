@@ -24,7 +24,7 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import Decision
-from opentelemetry.trace import StatusCode
+from opentelemetry.trace import NonRecordingSpan, SpanContext, StatusCode, TraceFlags
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 from taskiq import TaskiqMessage, TaskiqResult
@@ -43,6 +43,7 @@ from english_agent.tracing import (
     get_tracer,
     instrument_engine,
     mark_learner,
+    own_trace_when_unsampled,
     record_model_input,
     record_model_output,
 )
@@ -328,6 +329,37 @@ def test_a_job_is_the_root_of_its_own_trace_linked_to_its_enqueuer(spans: InMemo
     assert delivered.parent is None
     assert delivered.context.trace_id != tick.get_span_context().trace_id
     assert [link.context.span_id for link in delivered.links] == [tick.get_span_context().span_id]
+
+
+def test_a_content_run_inside_a_sampled_out_send_starts_a_trace_of_its_own(spans: InMemorySpanExporter) -> None:
+    """Nine in ten sends are not traced; the run that had to write a topic there must be."""
+    dropped = SpanContext(trace_id=0xABC, span_id=0xDEF, is_remote=False, trace_flags=TraceFlags(TraceFlags.DEFAULT))
+    with trace.use_span(NonRecordingSpan(dropped)):
+        arguments = own_trace_when_unsampled()
+        with get_tracer().start_as_current_span("topic.run", **arguments):
+            pass
+
+    run = _by_name(spans)["topic.run"]
+    assert run.parent is None and run.context.trace_id != dropped.trace_id
+    assert [link.context.span_id for link in run.links] == [dropped.span_id]
+    assert RoutineSampler(0.0).should_sample(None, 1, "topic.run").decision is Decision.RECORD_AND_SAMPLE
+
+
+def test_a_content_run_in_a_kept_trace_or_in_none_stays_where_it_is(spans: InMemorySpanExporter) -> None:
+    assert own_trace_when_unsampled() == {}  # no trace around it: a command-line run
+    with get_tracer().start_as_current_span("job.generate_content"):
+        assert own_trace_when_unsampled() == {}  # its own job is always traced: the run is its child
+
+
+def test_what_follows_a_job_does_not_name_its_learner(spans: InMemorySpanExporter) -> None:
+    job = JobMiddleware(())
+    running = job.pre_execute(TaskiqMessage(task_id="t9", task_name="deliver_lesson", labels={}, args=[], kwargs={}))
+    mark_learner(7, date(2026, 11, 6))
+    job.post_execute(running, TaskiqResult(is_err=False, return_value=None, execution_time=0.1))
+    with get_tracer().start_as_current_span("XACK"):  # the stream's acknowledgement, in the same task
+        pass
+
+    assert dict(_by_name(spans)["XACK"].attributes or {}) == {}
 
 
 @pytest.mark.parametrize(

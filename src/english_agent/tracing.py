@@ -136,6 +136,19 @@ class RoutineSampler(Sampler):
         return f"RoutineSampler({self._routine.rate})"
 
 
+def own_trace_when_unsampled() -> dict[str, Any]:
+    """Span arguments for model work that is traced even when the trace around it was sampled out.
+
+    A topic is normally written by its own job, whose trace is always kept. When a lesson's send
+    has to write it, the send's trace is a routine one and most are dropped: the content run then
+    starts a trace of its own, linked to the send, and the sampler keeps it by its name.
+    """
+    current = trace.get_current_span().get_span_context()
+    if not current.is_valid or current.trace_flags.sampled:
+        return {}
+    return {"context": Context(), "links": [Link(current)]}
+
+
 def _capped(value: Any) -> str:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     return text[:_MAX_CONTENT_CHARS]
