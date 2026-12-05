@@ -1,4 +1,4 @@
-from datetime import date, time
+from datetime import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -70,9 +70,6 @@ class Settings(BaseSettings):
     telegram_global_rate_per_second: float = Field(default=25.0, gt=0)
     telegram_chat_rate_per_second: float = Field(default=1.0, gt=0)
     admin_chat_id: str = ""  # where operational alerts go; empty = alerts are only logged
-
-    # Command-line previews only (`pipeline --no-send --date`): course day 1 for picking a topic by date.
-    curriculum_start_date: date | None = None
 
     # Learner's CEFR level: picks which curriculum/<level>_topics.yaml is taught.
     # Default for a new learner only: once the learner picks a level in the bot, the
@@ -155,12 +152,6 @@ class Settings(BaseSettings):
     # default: a prompt carries the learner's own sentences and whole fetched pages.
     trace_llm_input: bool = False
 
-    @field_validator("curriculum_start_date", mode="before")
-    @classmethod
-    def empty_date_is_none(cls, value: object) -> object:
-        # GitHub Actions passes an unset variable as an empty string.
-        return value or None
-
     @field_validator("timezone")
     @classmethod
     def known_timezone(cls, value: str) -> str:
@@ -169,9 +160,6 @@ class Settings(BaseSettings):
         except ZoneInfoNotFoundError as error:
             raise ValueError(f"unknown timezone {value!r}") from error
         return value
-
-    def telegram_configured(self) -> bool:
-        return bool(self.telegram_bot_token.get_secret_value()) and bool(self.telegram_chat_id)
 
     def default_schedule(self) -> LearnerSchedule:
         """The schedule a new learner starts with."""

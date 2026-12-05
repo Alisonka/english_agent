@@ -4,7 +4,7 @@ from conftest import topic_content_payload
 from english_agent.models.lesson import TELEGRAM_MAX_MESSAGE_LENGTH
 from english_agent.models.profile import TopicWeakPoint
 from english_agent.models.topic import STEP_MESSAGE_LIMIT, TopicContent
-from english_agent.telegram.render import count_lines, progress_bar, render_cheat_sheet, render_step
+from english_agent.telegram.render import progress_bar, render_cheat_sheet, render_step
 
 CONTENT = TopicContent.model_validate(topic_content_payload())
 
@@ -12,7 +12,7 @@ CONTENT = TopicContent.model_validate(topic_content_payload())
 def test_render_step_is_short_and_scannable() -> None:
     message = render_step(CONTENT.step(1))
     assert len(message) <= STEP_MESSAGE_LIMIT
-    assert count_lines(message) <= 12
+    assert sum(1 for line in message.splitlines() if line.strip()) <= 12  # scannable: a dozen lines at most
     assert "<tg-spoiler>" in message and "📘" in message and "шаг 1 из 2" in message
 
 

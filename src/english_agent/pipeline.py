@@ -7,7 +7,7 @@ shared by everyone who reaches it. From the command line:
 
 uv run python -m english_agent.pipeline                                 # TELEGRAM_CHAT_ID's next lesson, send
 uv run python -m english_agent.pipeline --topic there_is_are            # a specific topic, send
-uv run python -m english_agent.pipeline --date 2026-11-05 --no-send     # topic of that course day, print only
+uv run python -m english_agent.pipeline --topic there_is_are --no-send  # write the topic and print it only
 
 A sent lesson is recorded in the `lessons` table (one per learner per day); a run for a
 day that already has a sent lesson does nothing. `--no-send` never touches the database.
@@ -24,7 +24,6 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import cast
-from zoneinfo import ZoneInfo
 
 from anthropic import AsyncAnthropic
 from opentelemetry import trace
@@ -88,19 +87,6 @@ def resolve_cefr(explicit: str | None, learner: LearnerRecord | None, default: C
     if explicit is not None:
         return cast(Cefr, explicit)
     return learner.cefr if learner is not None else default
-
-
-def local_today(settings: Settings) -> date:
-    """Today in the default TIMEZONE; for command-line runs (a learner's day uses their own zone)."""
-    return datetime.now(ZoneInfo(settings.timezone)).date()
-
-
-def topic_for_day(curriculum: Curriculum, day: int) -> CurriculumTopic | None:
-    """Topic for 0-based course day `day`, or None once every topic has been sent (command-line previews)."""
-    if day < 0:
-        raise ValueError("day must be non-negative")
-    topics = sorted(curriculum.topics, key=lambda topic: topic.order)
-    return topics[day] if day < len(topics) else None
 
 
 async def notify(sender: Sender, chat_id: str, text: str) -> None:
@@ -616,37 +602,22 @@ async def _finish_course(
 
 async def preview_topic(
     settings: Settings,
-    today: date,
     *,
-    topic_id: str | None,
+    topic_id: str,
     level: Cefr,
     sender: Sender | None = None,
     chat_id: str | None = None,
 ) -> int:
-    """Write (and print) a topic without the database: `topic_id`, or the topic of course day `today`.
+    """Write (and print) the topic `topic_id` without the database.
 
     With a `sender` (a send run with `--no-store`) every step and the cheat sheet go to the chat at
     once, which shows the whole topic as a learner would get it over several days.
     """
     curriculum = load_curriculum(level)
-    if topic_id:
-        topic = next((item for item in curriculum.topics if item.id == topic_id), None)
-        if topic is None:
-            log.error("unknown topic %r", topic_id)
-            return USAGE
-    else:
-        start = settings.curriculum_start_date
-        if start is None:
-            log.error("CURRICULUM_START_DATE must be set (or pass --topic)")
-            return USAGE
-        day = (today - start).days
-        if day < 0:
-            print(f"course starts on {start.isoformat()}")
-            return OK
-        topic = topic_for_day(curriculum, day)
-        if topic is None:
-            print(COURSE_FINISHED)
-            return OK
+    topic = next((item for item in curriculum.topics if item.id == topic_id), None)
+    if topic is None:
+        log.error("unknown topic %r", topic_id)
+        return USAGE
     session = await run_topic_session(topic, settings, cefr=level, curriculum_version=curriculum.version)
     log.info("topic %s run: %s", topic.id, session.report.summary())
     content = session.content
@@ -680,12 +651,8 @@ async def open_sender(settings: Settings) -> AsyncIterator[Sender]:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Research a topic, write the lesson and send it to Telegram.")
     parser.add_argument("--topic", help="topic id from the level's curriculum file (default: the learner's next one)")
-    parser.add_argument(
-        "--date",
-        type=date.fromisoformat,
-        help="the lesson's day, YYYY-MM-DD (default: today); with --no-send, picks the topic of that course day",
-    )
-    parser.add_argument("--no-send", action="store_true", help="print the lesson but do not send it to Telegram")
+    parser.add_argument("--date", type=date.fromisoformat, help="the lesson's day, YYYY-MM-DD (default: today)")
+    parser.add_argument("--no-send", action="store_true", help="write --topic and print it; nothing is sent or stored")
     parser.add_argument(
         "--no-store", action="store_true", help="do not read or record lessons in the database (implied by --no-send)"
     )
@@ -714,11 +681,11 @@ async def _run(settings: Settings, args: argparse.Namespace) -> int:
                 return USAGE
         sender = await stack.enter_async_context(open_sender(settings)) if send else None
         if stores is None:
-            today = args.date or local_today(settings)
+            if not args.topic:  # a learner's next lesson is in the database: a preview needs its topic named
+                log.error("pass --topic: without the database there is no learner whose next lesson to pick")
+                return USAGE
             level = cast(Cefr, args.level or settings.learner_cefr)
-            return await preview_topic(
-                settings, today, topic_id=args.topic, level=level, sender=sender, chat_id=chat_id
-            )
+            return await preview_topic(settings, topic_id=args.topic, level=level, sender=sender, chat_id=chat_id)
         assert sender is not None
         learner = await stores.learners.get_or_create(chat_id, settings.learner_cefr, settings.default_schedule())
         today = args.date or local_now(learner.timezone, datetime.now(UTC)).date()

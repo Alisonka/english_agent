@@ -157,11 +157,6 @@ def progress_bar(index: int, total: int) -> str:
     return "▰" * index + "▱" * (total - index)
 
 
-def count_lines(text: str) -> int:
-    """Non-empty lines of a rendered message; used to keep a step scannable."""
-    return sum(1 for line in text.splitlines() if line.strip())
-
-
 def _step_example_line(example: StepExample) -> str:
     # The English shows the construction in bold; the Russian hides behind a spoiler for self-check.
     return f"✅ {highlight(example)} — <tg-spoiler>{_e(example.ru)}</tg-spoiler>"

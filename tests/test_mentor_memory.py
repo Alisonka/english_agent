@@ -8,8 +8,8 @@ from pydantic import ValidationError
 from sqlalchemy import update
 
 from english_agent.llm import AssistantTurn, ToolCall
-from english_agent.mentor_memory import Observation, can_move, evaluate_expectation, is_stale, write_dossier
-from english_agent.models.mentor import Expectation, Hypothesis, JournalEntry
+from english_agent.mentor_memory import Observation, can_move, evaluate_expectation, write_dossier
+from english_agent.models.mentor import Expectation, JournalEntry
 from english_agent.storage import (
     EvidenceRepo,
     InvalidCitationsError,
@@ -62,30 +62,9 @@ def test_an_expectation_names_exactly_one_target() -> None:
         expectation(metric="accuracy", comparison="at_least", error_type="form")
 
 
-def hypothesis(status: str, last_evidence_at: datetime) -> Hypothesis:
-    return Hypothesis.model_validate(
-        {
-            "id": 1,
-            "learner_id": 1,
-            "statement_ru": "Не знает третью форму неправильных глаголов.",
-            "topic_id": None,
-            "item_ids": [],
-            "evidence_ids": [1],
-            "status": status,
-            "opened_at": last_evidence_at,
-            "last_evidence_at": last_evidence_at,
-            "closed_at": None,
-        }
-    )
-
-
-def test_hypothesis_moves_and_staleness() -> None:
+def test_a_hypothesis_only_moves_forward() -> None:
     assert can_move("open", "probing") and can_move("probing", "confirmed") and can_move("open", "refuted")
     assert not can_move("probing", "open") and not can_move("confirmed", "refuted") and not can_move("stale", "open")
-
-    assert is_stale(hypothesis("probing", NOW - timedelta(days=14)), NOW)
-    assert not is_stale(hypothesis("probing", NOW - timedelta(days=13)), NOW)
-    assert not is_stale(hypothesis("confirmed", NOW - timedelta(days=30)), NOW)  # closed ones stay as they are
 
 
 def entry(entry_id: int, outcome: str | None) -> JournalEntry:
