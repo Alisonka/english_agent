@@ -178,7 +178,8 @@ nothing when tracing is off (no endpoint configured).
 
 Every job is the root of its own trace, linked to the code that enqueued it, so a trace is
 one unit of work: a Mentor session, a topic's content run, a grade, a dispute, a tutor
-answer. Those are always kept. The routine traces (the minute tick, a day's sends, each
+answer. Those are always kept (a content run that a lesson's send had to do itself starts a
+trace of its own when the send's trace is not kept). The routine traces (the minute tick, a day's sends, each
 Telegram update, a worker polling Redis) say the same thing by the thousand, so
 `TRACES_SAMPLE_RATIO` keeps a share of them (compose: one in ten).
 

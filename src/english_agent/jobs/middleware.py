@@ -85,4 +85,5 @@ class JobMiddleware(TaskiqMiddleware):
         JOB_SECONDS.labels(message.task_name).observe(time.monotonic() - started)
         span.end()
         otel_context.detach(attached)
+        forget_learner()  # what follows the job in this task (the stream's ack) is no part of the learner's trace
         pop(fields)

@@ -44,7 +44,7 @@ from english_agent.research.tools import LiveResearchTools
 from english_agent.step_writer import write_step
 from english_agent.summary_writer import write_summary
 from english_agent.topic_planner import plan_topic
-from english_agent.tracing import get_tracer
+from english_agent.tracing import get_tracer, own_trace_when_unsampled
 
 
 class ReviewRejected(LLMWriteError):
@@ -331,7 +331,7 @@ async def run_topic_session(
     content: TopicContent | None = None
     outcome: RunOutcome
     error: str | None
-    with get_tracer().start_as_current_span("topic.run") as span:
+    with get_tracer().start_as_current_span("topic.run", **own_trace_when_unsampled()) as span:
         span.set_attribute("topic.id", topic.id)
         span.set_attribute("topic.cefr", cefr)
         try:
