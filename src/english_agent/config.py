@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     telegram_global_rate_per_second: float = Field(default=25.0, gt=0)
     telegram_chat_rate_per_second: float = Field(default=1.0, gt=0)
     admin_chat_id: str = ""  # where operational alerts go; empty = alerts are only logged
+    # The bot alerts when the newest database backup (scripts/pg_backup.sh records each one) is older
+    # than this, or none was ever made. 0: backups are not watched (a laptop, a load test).
+    backup_stale_hours: int = Field(default=36, ge=0)
 
     # Learner's CEFR level: picks which curriculum/<level>_topics.yaml is taught.
     # Default for a new learner only: once the learner picks a level in the bot, the
