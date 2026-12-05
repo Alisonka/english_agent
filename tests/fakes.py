@@ -183,9 +183,6 @@ class FakeLessons:
     async def get(self, learner_id: int, day: date) -> LessonRecord | None:
         return self.rows.get((learner_id, day))
 
-    async def sent_on(self, learner_id: int, day: date) -> bool:
-        return self.is_sent(learner_id, day)
-
     def is_sent(self, learner_id: int, day: date) -> bool:
         row = self.rows.get((learner_id, day))
         return row is not None and row.status == "sent"
@@ -246,9 +243,6 @@ class FakeLessons:
             error=None,
             message_ids=[],
         )
-
-    async def statuses(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonStatus]:
-        return {key: self.rows[key].status for key in keys if key in self.rows}
 
     async def states(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonState]:
         return {
@@ -346,13 +340,6 @@ class FakeLessons:
         for row in stale:
             self._set(row.id, status="skipped", claimed_at=None)
         return len(stale)
-
-    async def sent_topic_ids(self, learner_id: int, cefr: Cefr) -> set[str]:
-        return {
-            r.topic_id
-            for (lid, _), r in self.rows.items()
-            if lid == learner_id and r.cefr == cefr and r.status == "sent"
-        }
 
     async def sent_steps(self, learner_id: int, cefr: Cefr) -> list[SentStep]:
         sent = [r for (lid, _), r in self.rows.items() if lid == learner_id and r.cefr == cefr and r.status == "sent"]

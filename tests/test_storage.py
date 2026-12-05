@@ -99,13 +99,10 @@ async def test_failed_lesson_can_be_retried_but_a_sent_one_is_final(sessions: Se
         learner.id, DAY, topic_id=lesson.topic_id, cefr="A2", reason="boom", curriculum_version=3
     )
     assert (failed.status, failed.lesson, failed.error) == ("failed", None, "boom")
-    assert not await lessons.sent_on(learner.id, DAY)
 
     sent = await lessons.record_sent(learner.id, DAY, lesson, [1], curriculum_version=3)
     assert sent.id == failed.id
-    assert sent.error is None
-    assert await lessons.sent_on(learner.id, DAY)
-    assert not await lessons.sent_on(learner.id, DAY + timedelta(days=1))
+    assert sent.error is None and sent.status == "sent"
 
     with pytest.raises(LessonAlreadySentError):
         await lessons.record_sent(learner.id, DAY, lesson, [2], curriculum_version=3)
@@ -594,7 +591,7 @@ async def test_set_schedule_and_pause_of_an_unknown_chat_return_none(sessions: S
     assert await learners.set_paused("404", True) is None
 
 
-async def test_lesson_statuses_and_sent_topics(sessions: SessionFactory, lesson: Lesson) -> None:
+async def test_lesson_states_come_without_payloads_in_one_query(sessions: SessionFactory, lesson: Lesson) -> None:
     learner = await LearnerRepo(sessions).get_or_create("42", "A2")
     lessons = LessonRepo(sessions)
     await lessons.record_sent(learner.id, DAY, lesson, [1], curriculum_version=1)
@@ -603,10 +600,9 @@ async def test_lesson_statuses_and_sent_topics(sessions: SessionFactory, lesson:
     )
 
     keys = [(learner.id, DAY), (learner.id, DAY + timedelta(days=1)), (learner.id, DAY + timedelta(days=2))]
-    assert await lessons.statuses(keys) == {keys[0]: "sent", keys[1]: "failed"}
-    assert await lessons.statuses([]) == {}
-    assert await lessons.sent_topic_ids(learner.id, "A2") == {lesson.topic_id}
-    assert await lessons.sent_topic_ids(learner.id, "B1") == set()
+    states = await lessons.states(keys)
+    assert {key: state.status for key, state in states.items()} == {keys[0]: "sent", keys[1]: "failed"}
+    assert states[keys[0]].sent_at is not None and await lessons.states([]) == {}
 
 
 # --- shared lesson content -----------------------------------------------------------

@@ -157,8 +157,6 @@ class LearnerStore(Protocol):
 class LessonStore(Protocol):
     async def get(self, learner_id: int, day: date) -> LessonRecord | None: ...
 
-    async def sent_on(self, learner_id: int, day: date) -> bool: ...
-
     async def record_sent(
         self,
         learner_id: int,
@@ -177,10 +175,6 @@ class LessonStore(Protocol):
     async def record_practice_day(
         self, learner_id: int, day: date, *, day_type: str, cefr: Cefr, curriculum_version: int | None
     ) -> LessonRecord: ...
-
-    async def statuses(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonStatus]: ...
-
-    async def sent_topic_ids(self, learner_id: int, cefr: Cefr) -> set[str]: ...
 
     async def sent_steps(self, learner_id: int, cefr: Cefr) -> list[SentStep]: ...
 
@@ -931,11 +925,6 @@ class LessonRepo:
             row = await self._find(session, learner_id, day)
             return None if row is None else LessonRecord.model_validate(row)
 
-    async def sent_on(self, learner_id: int, day: date) -> bool:
-        async with session_scope(self._sessions) as session:
-            row = await self._find(session, learner_id, day)
-            return row is not None and row.status == "sent"
-
     async def record_sent(
         self,
         learner_id: int,
@@ -975,28 +964,6 @@ class LessonRepo:
             telegram_message_ids=[],
             sent_at=None,
         )
-
-    async def statuses(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonStatus]:
-        """The status of each (learner id, day) that has a row; one query, no payloads."""
-        if not keys:
-            return {}
-        async with session_scope(self._sessions) as session:
-            rows = await session.execute(
-                select(LessonRow.learner_id, LessonRow.lesson_date, LessonRow.status).where(
-                    tuple_(LessonRow.learner_id, LessonRow.lesson_date).in_(keys)
-                )
-            )
-            return {(learner_id, day): narrow(LessonStatus, status) for learner_id, day, status in rows}
-
-    async def sent_topic_ids(self, learner_id: int, cefr: Cefr) -> set[str]:
-        """Topics of this level the learner already got: the next lesson is the first topic not in here."""
-        async with session_scope(self._sessions) as session:
-            rows = await session.scalars(
-                select(LessonRow.topic_id).where(
-                    LessonRow.learner_id == learner_id, LessonRow.cefr == cefr, LessonRow.status == "sent"
-                )
-            )
-            return set(rows)
 
     async def sent_steps(self, learner_id: int, cefr: Cefr) -> list[SentStep]:
         """Every step the learner has been sent at this level, oldest first (no payloads)."""
@@ -2146,18 +2113,6 @@ class KnowledgeRepo:
         async with session_scope(self._sessions) as session:
             rows = await session.scalars(select(QuestionStatRow).where(QuestionStatRow.question_key.in_(keys)))
             return {row.question_key: QuestionStat.model_validate(row) for row in rows}
-
-    async def item_questions(self, item_ids: list[int]) -> list[QuestionStat]:
-        """Every calibrated question of these items (for the item's mastery)."""
-        if not item_ids:
-            return []
-        async with session_scope(self._sessions) as session:
-            rows = await session.scalars(
-                select(QuestionStatRow)
-                .where(QuestionStatRow.item_id.in_(item_ids))
-                .order_by(QuestionStatRow.question_key)
-            )
-            return [QuestionStat.model_validate(row) for row in rows]
 
 
 class MentorMemoryRepo:

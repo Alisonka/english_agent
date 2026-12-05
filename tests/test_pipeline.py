@@ -302,17 +302,6 @@ def test_main_failure_notice_that_cannot_be_delivered_is_logged(
 START = date(2026, 11, 1)
 
 
-def test_topic_for_day_follows_curriculum_order() -> None:
-    curriculum = load_curriculum()
-    ordered = curriculum.topic_ids()
-
-    days = [0, 1, len(ordered) - 1, len(ordered)]
-    picked = [pipeline.topic_for_day(curriculum, day) for day in days]
-    assert [topic.id if topic else None for topic in picked] == [ordered[0], ordered[1], ordered[-1], None]
-    with pytest.raises(ValueError):
-        pipeline.topic_for_day(curriculum, -1)
-
-
 @pytest.fixture
 def generated(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Stub the generator (previews and the database-backed path alike), collecting the topic ids asked for."""
@@ -324,12 +313,6 @@ def generated(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     monkeypatch.setattr(pipeline, "run_topic_session", fake_topic)
     return topics
-
-
-def preview(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> None:
-    values: dict[str, Any] = {"curriculum_start_date": START}
-    settings = make_settings(**(values | overrides))
-    monkeypatch.setattr(pipeline, "get_settings", lambda: settings)
 
 
 def test_main_sends_the_learners_next_topic(
@@ -348,60 +331,19 @@ def test_main_sends_the_learners_next_topic(
     assert len(sent) == 2  # step 1 on the first day, step 2 on the third
 
 
-def test_main_no_send_previews_the_topic_of_today(monkeypatch: pytest.MonkeyPatch, generated: list[str]) -> None:
-    preview(monkeypatch, curriculum_start_date=pipeline.local_today(make_settings()))
-    assert pipeline.main(["--no-send"]) == 0
-    assert generated == [load_curriculum().topic_ids()[0]]
-
-
-def test_main_explicit_topic_overrides_the_preview_day(monkeypatch: pytest.MonkeyPatch, generated: list[str]) -> None:
-    preview(monkeypatch)
-    assert pipeline.main(["--topic", "there_is_are", "--date", "2026-11-01", "--no-send"]) == 0
-    assert generated == ["there_is_are"]
-
-
-def test_main_preview_requires_start_date_without_topic(
+def test_main_preview_needs_its_topic_named(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, generated: list[str]
 ) -> None:
-    preview(monkeypatch, curriculum_start_date=None)
-    assert pipeline.main(["--no-send"]) == 2
-    assert "CURRICULUM_START_DATE" in caplog.text
-    assert generated == []
-
-
-def test_main_preview_before_course_start_does_nothing(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], generated: list[str]
-) -> None:
-    preview(monkeypatch)
-    assert pipeline.main(["--date", "2026-10-31", "--no-send"]) == 0
-    assert "course starts on 2026-11-01" in capsys.readouterr().out
-    assert generated == []
-
-
-def test_main_preview_after_the_last_topic_stays_silent(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    fake_telegram: None,
-    sent: Sent,
-) -> None:
-    preview(monkeypatch)
-    day = START + timedelta(days=len(load_curriculum().topics))
-    assert pipeline.main(["--date", day.isoformat(), "--no-send"]) == 0
-    assert pipeline.COURSE_FINISHED in capsys.readouterr().out
-    assert sent == []
+    monkeypatch.setattr(pipeline, "get_settings", make_settings)
+    assert pipeline.main(["--no-send"]) == 2  # whose next lesson? That is in the database
+    assert "--topic" in caplog.text and generated == []
 
 
 def test_main_rejects_malformed_date(monkeypatch: pytest.MonkeyPatch) -> None:
-    preview(monkeypatch)
+    monkeypatch.setattr(pipeline, "get_settings", make_settings)
     with pytest.raises(SystemExit) as info:
         pipeline.main(["--date", "01.11.2026"])
     assert info.value.code == 2
-
-
-@pytest.mark.parametrize(("raw", "expected"), [("2026-11-01", START), ("", None)])
-def test_start_date_from_env(monkeypatch: pytest.MonkeyPatch, raw: str, expected: date | None) -> None:
-    monkeypatch.setenv("CURRICULUM_START_DATE", raw)
-    assert make_settings().curriculum_start_date == expected
 
 
 MSK = ZoneInfo("Europe/Moscow")

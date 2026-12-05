@@ -255,7 +255,6 @@ Configuration is read from environment variables or a local `.env` file (see
 | `ANTHROPIC_API_KEY` | yes | – | Anthropic (Claude) API key |
 | `TELEGRAM_BOT_TOKEN` | for sending | – | Bot token from @BotFather |
 | `TELEGRAM_CHAT_ID` | for CLI runs | – | The chat command-line runs act on (`pipeline`, `telegram ping`, `storage set-schedule`); learners register with /start |
-| `CURRICULUM_START_DATE` | for `--no-send` previews | – | Course day 1 (`YYYY-MM-DD`) when previewing the topic of a day |
 | `DATABASE_URL` | for sending | – | PostgreSQL URL, `postgresql+psycopg://english_agent:<pw>@localhost:5432/english_agent` (compose sets it for its services) |
 | `POSTGRES_PASSWORD` | for compose | – | Password of the compose `postgres` service; use a URL-safe one (`openssl rand -hex 24`) |
 | `LESSON_SEND_TIME` | no | `09:00` | A new learner's lesson time (each learner then sets their own with /time) |
@@ -332,12 +331,11 @@ Run the full pipeline (research + write a lesson + send it to Telegram):
 uv run python -m english_agent.pipeline --topic there_is_are
 ```
 
-Add `--no-send` to only print the lesson without sending it. Without `--topic`
+Add `--no-send` to only write and print the topic. Without `--topic`
 the pipeline executes the learner's plan for the day, as the morning job does: the
 next step of their course, so a failed day, a pause or a missed day never loses
-a topic. The learner is `TELEGRAM_CHAT_ID` unless `--chat` names another one.
-`--no-send` without `--topic` previews the topic of a course day instead, counted
-from `CURRICULUM_START_DATE` (`--date YYYY-MM-DD` picks the day). After the last
+a topic. The learner is `TELEGRAM_CHAT_ID` unless `--chat` names another one, and
+`--date YYYY-MM-DD` runs another day than today. After the last
 topic the learner hears "курс завершён" once and stops getting lessons until they
 pick another level. A topic that could not be written does not cost the learner the
 day: they get a review quiz from their own cards, and only a learner with nothing to
@@ -345,8 +343,9 @@ review yet is told the lesson failed (without error details: those go to the log
 
 Sending needs PostgreSQL (`DATABASE_URL`): every sent lesson is recorded in the
 `lessons` table, one per learner per day, and a run for a day whose lesson is
-already sent does nothing. `--no-send` never touches the database; `--no-store`
-sends without it.
+already sent does nothing. `--no-send` never touches the database and `--no-store`
+sends without it: both need `--topic`, since a learner's next lesson is only known
+from the database.
 
 ### Learners and their schedule
 

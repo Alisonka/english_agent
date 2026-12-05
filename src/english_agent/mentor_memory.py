@@ -1,8 +1,8 @@
 """Rules of the Mentor's memory that code, not the model, applies.
 
 - An expectation's outcome is computed from the answers in its window (`evaluate_expectation`).
-- A hypothesis moves open -> probing -> confirmed | refuted, and goes stale after two weeks
-  without new evidence (`can_move`, `is_stale`).
+- A hypothesis moves open -> probing -> confirmed | refuted (`can_move`), and goes stale after
+  `STALE_AFTER` without new evidence (`MentorMemoryRepo.close_stale`).
 - The journal is folded into a short dossier by one model call (`write_dossier`), so a session
   reads the dossier and the fresh entries, not the whole history.
 """
@@ -16,12 +16,10 @@ from typing import Any
 
 from english_agent.llm import ChatLLM, submit_model, tool_schema
 from english_agent.models.mentor import (
-    CLOSED_HYPOTHESES,
     Dossier,
     DossierDraft,
     Expectation,
     ExpectationOutcome,
-    Hypothesis,
     HypothesisStatus,
     JournalEntry,
 )
@@ -64,10 +62,6 @@ def evaluate_expectation(expectation: Expectation, observations: list[Observatio
 
 def can_move(current: HypothesisStatus, target: HypothesisStatus) -> bool:
     return target in _MOVES.get(current, frozenset())
-
-
-def is_stale(hypothesis: Hypothesis, now: datetime) -> bool:
-    return hypothesis.status not in CLOSED_HYPOTHESES and now - hypothesis.last_evidence_at >= STALE_AFTER
 
 
 async def write_dossier(
