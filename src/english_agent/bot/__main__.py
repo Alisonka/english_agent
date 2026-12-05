@@ -39,7 +39,7 @@ from english_agent.storage.repositories import sql_stores
 from english_agent.telegram.sender import Sender, make_bot
 from english_agent.telegram.throttle import RedisRateLimiter
 from english_agent.tracing import configure_tracing, instrument_engine
-from english_agent.watchdog import RedisTickClock, watch_ticks
+from english_agent.watchdog import BACKUP_KEY, RedisTickClock, watch_backups, watch_ticks
 
 log = logging.getLogger(__name__)
 
@@ -97,10 +97,15 @@ async def serve(settings: Settings) -> int:
         dispatcher = build_dispatcher(BotDeps(settings, stores, sender, jobs, available_cefr_levels()))
         heartbeat = asyncio.create_task(beat(), name="heartbeat")
         stack.callback(heartbeat.cancel)
-        watchdog = asyncio.create_task(
-            watch_ticks(RedisTickClock(redis), Alerter(sender, settings.admin_chat_id)), name="tick-watchdog"
-        )
+        alerter = Alerter(sender, settings.admin_chat_id)
+        watchdog = asyncio.create_task(watch_ticks(RedisTickClock(redis), alerter), name="tick-watchdog")
         stack.callback(watchdog.cancel)
+        if settings.backup_stale_hours:
+            backups = asyncio.create_task(
+                watch_backups(RedisTickClock(redis, BACKUP_KEY), alerter, stale_hours=settings.backup_stale_hours),
+                name="backup-watchdog",
+            )
+            stack.callback(backups.cancel)
 
         if settings.telegram_webhook_url:
             await _serve_webhook(settings, dispatcher, bot)

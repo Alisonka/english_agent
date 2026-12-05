@@ -312,6 +312,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `TELEGRAM_API_BASE` | no | `https://api.telegram.org` | Bot API server (a fake one in load tests) |
 | `TELEGRAM_WEBHOOK_URL` / `TELEGRAM_WEBHOOK_SECRET` / `TELEGRAM_WEBHOOK_PORT` | no | – / – / `8080` | Receive updates by webhook instead of long polling |
 | `ADMIN_CHAT_ID` | no | – | Chat that receives operational alerts |
+| `BACKUP_STALE_HOURS` | no | `36` | The bot alerts when the newest database backup is older than this (or none exists); `0` does not watch backups |
 | `LESSON_CATCH_UP_HOURS` | no | `6` | A lesson not sent this long after its send time is not sent that day |
 | `INACTIVITY_PAUSE_DAYS` | no | `7` | A learner who answered nothing this many days in a row is paused and told how to come back (/resume); `0` never pauses |
 | `JOB_QUEUE` | no | `batch` | The job stream this worker reads: `batch`, `delivery` or `interactive` (compose sets it) |
@@ -416,7 +417,8 @@ Everything runs on the server (`ssh vpn`) as one docker compose stack, see
   `ADMIN_CHAT_ID`, and the "English Agent" dashboard (see Operations).
 
 Each finished tick is recorded in Redis. The bot alerts `ADMIN_CHAT_ID` when none finished for five
-minutes, so a dead scheduler or worker does not stop lessons silently.
+minutes, so a dead scheduler or worker does not stop lessons silently; it watches the age of the
+newest database backup the same way (see Backups).
 
 ```bash
 cd ~/english_agent && git pull
@@ -652,7 +654,13 @@ uv run alembic revision --autogenerate -m "add a table"  # then review the gener
 ### Backups
 
 [scripts/pg_backup.sh](scripts/pg_backup.sh) writes a `pg_dump -Fc` into
-`~/backups/english_agent/` and keeps the 14 newest. The systemd user units in
+`~/backups/english_agent/`, checks that the dump lists its contents (an empty or cut-short
+one never replaces a good one) and keeps the 14 newest. With `BACKUP_REMOTE` set to an
+[rclone](https://rclone.org/) remote (`s3:my-bucket/english_agent`, configured on the server)
+each dump is also copied off the server: its own disk is no backup of it. Every backup that
+went through records its time, and the bot alerts `ADMIN_CHAT_ID` when the newest one is older
+than `BACKUP_STALE_HOURS` or none was ever made, so a backup that silently stopped is not found
+on the day it is needed. The systemd user units in
 [deploy/systemd/](deploy/systemd/) run it daily at 03:00:
 
 ```bash
