@@ -179,9 +179,9 @@ nothing when tracing is off (no endpoint configured).
 Every job is the root of its own trace, linked to the code that enqueued it, so a trace is
 one unit of work: a Mentor session, a topic's content run, a grade, a dispute, a tutor
 answer. Those are always kept (a content run that a lesson's send had to do itself starts a
-trace of its own when the send's trace is not kept). The routine traces (the minute tick, a day's sends, each
-Telegram update, a worker polling Redis) say the same thing by the thousand, so
-`TRACES_SAMPLE_RATIO` keeps a share of them (compose: one in ten).
+trace of its own when the send's trace is not kept). The routine traces (the minute tick, a
+day's sends, each Telegram update, a worker polling Redis) say the same thing by the thousand,
+so `TRACES_SAMPLE_RATIO` keeps a share of them (compose: one in ten).
 
 The cost is estimated locally from token counts using the price table in
 [src/english_agent/llm/pricing.py](src/english_agent/llm/pricing.py) (the API does
@@ -756,7 +756,7 @@ src/english_agent/
   logs.py           # logging setup: text or JSON, bound context fields, trace ids
   tracing.py        # OpenTelemetry setup (opt-in OTLP export)
   metrics.py        # Prometheus metrics; alerts.py: operational alerts to ADMIN_CHAT_ID
-  health.py         # heartbeat file for container healthchecks; watchdog.py: is the tick alive
+  health.py         # heartbeat file for container healthchecks; watchdog.py: is the tick alive, is the backup fresh
   versions.py       # schema versions, prompt fingerprints, provenance
   paths.py          # repo-relative paths
 migrations/         # Alembic migrations
