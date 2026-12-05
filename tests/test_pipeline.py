@@ -529,7 +529,7 @@ async def _quiz_went_out(stores: Stores, lesson_id: int, question: Any, poll_id:
 
 
 async def test_a_learner_who_stopped_answering_is_paused_with_a_way_back(
-    run_tick: Tick, lesson: Lesson, generated: list[str], fake_telegram: None, sent: Sent
+    run_tick: Tick, lesson: Lesson, generated: list[str], telegram: FakeTelegram, sent: Sent
 ) -> None:
     stores, learners, lessons = fake_stores()
     learner = started(learners)
@@ -547,6 +547,14 @@ async def test_a_learner_who_stopped_answering_is_paused_with_a_way_back(
     assert lessons.rows[(learner.id, days[2])].status == "skipped"  # the day is closed, not retried every minute
     missed = [r for r in cast(FakeEvidence, stores.evidence).records if r.kind == "missed_day"]
     assert [r.payload["streak"] for r in missed] == [1, 2]
+
+    # The same morning's job delivered again, its worker having died before the pause was stored:
+    # the learner is paused now, and not told twice.
+    await stores.learners.set_paused("42", False)
+    runtime = pipeline.Runtime(settings, stores, fake_sender(telegram))
+    assert await pipeline.run_lesson_for_learner(runtime, learner, days[2], now=msk(9, 1, days[2])) == pipeline.OK
+    again = await stores.learners.get_by_id(learner.id)
+    assert again is not None and again.paused_at is not None and len(sent) == 3
 
     await stores.learners.set_paused("42", False)  # /resume
     await run_tick(stores, msk(9, 0, days[3]), settings)

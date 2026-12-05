@@ -51,6 +51,21 @@ def lesson_due(learner: LearnerRecord, state: LessonState | None, now: datetime,
     return now >= state.claimed_at + timedelta(minutes=settings.lesson_claim_stale_minutes)
 
 
+def lesson_still_comes_today(
+    learner: LearnerRecord, state: LessonState | None, now: datetime, settings: Settings
+) -> bool:
+    """Whether a learner who receives lessons (again) still gets one today: what /resume tells them.
+
+    Not when the day's row is closed (the lesson went out, or the day was skipped), nor once the
+    send window of `lesson_due` has passed.
+    """
+    if state is not None and state.status in ("sent", "skipped"):
+        return False
+    local = local_now(learner.timezone, now)
+    start = learner.lesson_send_time.hour * 60 + learner.lesson_send_time.minute
+    return local.hour * 60 + local.minute < min(start + settings.lesson_catch_up_hours * 60, 24 * 60)
+
+
 def practice_due(
     learner: LearnerRecord,
     state: LessonState | None,

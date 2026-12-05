@@ -42,6 +42,7 @@ LESSONS_FAILED = Counter("english_agent_lessons_failed_total", "Lesson attempts 
 # the one an alert fires on at the first failure exists from the start, at zero.
 LESSONS_FAILED.labels("true")
 LEARNERS_PAUSED = Counter("english_agent_learners_paused_total", "Learners the course paused", ["reason"])
+LEARNERS_PAUSED.labels("inactive")  # born at zero, like the series above: the first pause is an increase too
 ALERTS = Counter("english_agent_alerts_total", "Operational alerts raised", ["kind"])
 CONTENT_RUNS = Counter("english_agent_content_runs_total", "Topic content runs, by outcome", ["outcome"])
 REVIEWS = Counter("english_agent_reviews_total", "Critic reviews, by artifact and verdict", ["artifact", "verdict"])

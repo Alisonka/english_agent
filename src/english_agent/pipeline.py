@@ -59,6 +59,7 @@ from english_agent.tracing import configure_tracing, get_tracer
 COURSE_FINISHED = "Курс завершён: все темы пройдены."
 LESSON_FAILED = "Урок «{title}» сегодня не получился. Пришлю его завтра."
 REVIEW_INSTEAD = "Новая тема ещё готовится, поэтому сегодня повторяем пройденное. Тема придёт завтра."
+PAUSED_DAY = "paused"  # the day's row of the morning the course paused itself: it closes the day
 INACTIVE_PAUSED = (
     "От тебя давно нет ответов на задания, поэтому я ставлю уроки на паузу, чтобы не засыпать тебя "
     "сообщениями. Захочешь продолжить с того же места — напиши /resume."
@@ -346,13 +347,16 @@ async def _went_silent(
         )
     if not pause_after or len(silent) < pause_after:
         return False
-    await stores.lessons.record_practice_day(
-        learner.id, today, day_type="paused", cefr=level, curriculum_version=curriculum_version
-    )
+    closed = await stores.lessons.get(learner.id, today)
+    if closed is None or closed.topic_id != PAUSED_DAY:
+        # Told first, then paused: a worker that dies in between repeats the note, it never loses it.
+        await notify(runtime.sender, learner.telegram_chat_id, INACTIVE_PAUSED)
+        await stores.lessons.record_practice_day(
+            learner.id, today, day_type=PAUSED_DAY, cefr=level, curriculum_version=curriculum_version
+        )
+        LEARNERS_PAUSED.labels("inactive").inc()
+        log.info("no answer for %d days: the lessons are paused", len(silent))
     await stores.learners.set_paused(learner.telegram_chat_id, True)
-    LEARNERS_PAUSED.labels("inactive").inc()
-    log.info("no answer for %d days: the lessons are paused", len(silent))
-    await notify(runtime.sender, learner.telegram_chat_id, INACTIVE_PAUSED)
     return True
 
 

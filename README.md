@@ -379,7 +379,8 @@ bot is deactivated until they send /start again. A learner who simply stops
 answering is not messaged forever: every day whose quiz and translation task
 got no answer at all is recorded as `missed_day` evidence, and after
 `INACTIVITY_PAUSE_DAYS` such days in a row the course pauses itself with one
-message on how to continue (/resume picks up at the same step). To give an existing learner a
+message on how to continue (/resume picks up at the same step and says when the
+next lesson comes). To give an existing learner a
 schedule other than the defaults, e.g. the values of an older `.env`:
 
 ```bash

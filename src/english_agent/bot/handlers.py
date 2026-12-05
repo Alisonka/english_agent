@@ -29,9 +29,10 @@ from english_agent.bot.deps import BotDeps
 from english_agent.content import content_key
 from english_agent.grading import DISPUTE_PREFIX, GRADING
 from english_agent.models.cefr import Cefr
-from english_agent.models.schedule import LearnerSchedule, local_today, parse_clock, valid_timezone
+from english_agent.models.schedule import LearnerSchedule, local_now, local_today, parse_clock, valid_timezone
 from english_agent.models.storage import MAX_INTEREST_LENGTH, MAX_INTERESTS, LearnerGoal, LearnerRecord
 from english_agent.placement import start_placement
+from english_agent.planning import lesson_still_comes_today
 from english_agent.telegram.render import render_quiz_summary
 from english_agent.telegram.sender import TelegramError
 
@@ -60,6 +61,9 @@ BAD_TIME = "Напиши время в формате ЧЧ:ММ, наприме�
 BAD_TIMEZONE = "Не знаю такой часовой пояс. Пример: /timezone Europe/Moscow или /timezone Asia/Vladivostok"
 PAUSED = "Уроки на паузе. Продолжить — /resume."
 RESUMED = "Уроки продолжаются с той темы, на которой остановились."
+NEXT_LESSON_TODAY = " Следующий урок придёт сегодня в {at:%H:%M}."
+NEXT_LESSON_SOON = " Следующий урок придёт в ближайшие минуты."
+NEXT_LESSON_TOMORROW = " Следующий урок придёт завтра в {at:%H:%M}."
 DISPUTED = "Спасибо! Оценку проверят ещё раз, независимо, и пришлют ответ."
 UNAVAILABLE_LEVEL = "Этот уровень пока недоступен."
 LEVEL_PREFIX = "level:"
@@ -234,8 +238,24 @@ async def pause(message: Message, command: CommandObject, deps: BotDeps) -> None
     chat_id = str(message.chat.id)
     await _learner(deps, chat_id)
     paused = command.command == "pause"
-    await deps.stores.learners.set_paused(chat_id, paused)
-    await deps.sender.send_text(chat_id, PAUSED if paused else RESUMED)
+    learner = await deps.stores.learners.set_paused(chat_id, paused)
+    assert learner is not None
+    await deps.sender.send_text(chat_id, PAUSED if paused else RESUMED + await _next_lesson(deps, learner))
+
+
+async def _next_lesson(deps: BotDeps, learner: LearnerRecord) -> str:
+    """When the next lesson comes, for a learner who resumed: today's may be gone (sent, or the day closed)."""
+    if not learner.receives_lessons:
+        return ""  # not started or deactivated: /start, not the clock, brings the lessons back
+    now = datetime.now(UTC)
+    local = local_now(learner.timezone, now)
+    key = (learner.id, local.date())
+    state = (await deps.stores.lessons.states([key])).get(key)
+    if not lesson_still_comes_today(learner, state, now, deps.settings):
+        return NEXT_LESSON_TOMORROW.format(at=learner.lesson_send_time)
+    if local.time() < learner.lesson_send_time:
+        return NEXT_LESSON_TODAY.format(at=learner.lesson_send_time)
+    return NEXT_LESSON_SOON
 
 
 async def status(message: Message, deps: BotDeps) -> None:
