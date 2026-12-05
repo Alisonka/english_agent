@@ -17,7 +17,8 @@ from english_agent.config import Settings
 SessionFactory = async_sessionmaker[AsyncSession]
 
 
-def make_engine(settings: Settings) -> AsyncEngine:
+def make_engine(settings: Settings, *, read_only: bool = False) -> AsyncEngine:
+    """The process's engine. `read_only` makes PostgreSQL itself refuse every write on its connections."""
     url = settings.database_url.get_secret_value()
     if not url:
         raise ValueError("DATABASE_URL is not set")
@@ -28,6 +29,7 @@ def make_engine(settings: Settings) -> AsyncEngine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_recycle=1800,  # below typical server/proxy idle timeouts
+        connect_args={"options": "-c default_transaction_read_only=on"} if read_only else {},
     )
 
 

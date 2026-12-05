@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "english-agent-ops": {
+      "command": "uv",
+      "args": ["run", "python", "-m", "english_agent.ops_mcp"]
+    }
+  }
+}
