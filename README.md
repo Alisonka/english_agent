@@ -102,8 +102,11 @@ flowchart LR
   questions on today's step, one on the topic's least-recalled earlier step and one to three
   older items that are due (most overdue first, else the least recalled); the translation task
   (`TRANSLATION_SEND_TIME`) adds to two sentences on today's step one on an item missed in that
-  morning's quiz, else a due one. Questions asked in the last 60 days are avoided. The day plan
-  can lean it: focus items, probe questions, a quiz size.
+  morning's quiz, else a due one. Questions asked in the last 60 days are avoided, and among the
+  rest a quiz takes the ones whose difficulty suits the learner: the question they are predicted
+  to get right about 80 % of the time comes first (their ability against the question's calibrated
+  difficulty, see the learner model), so a strong learner meets a bank's harder questions and a
+  struggling one its easier ones. The day plan can lean it: focus items, probe questions, a quiz size.
   Poll answers and the translation are stored, wrong answers go to the `errors` table, and
   the translation is graded by `GRADER_MODEL` (corrections and an explanation in Russian,
   with a button to dispute the grade).

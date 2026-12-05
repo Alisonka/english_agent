@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import random
 from datetime import date, datetime, time
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -10,7 +10,9 @@ from aiogram.methods import SendMessage, SendPoll
 
 from english_agent.config import Settings
 from english_agent.jobs.planner import plan_tick
+from english_agent.knowledge import question_key
 from english_agent.models.exercise import BankExercise
+from english_agent.models.knowledge import LearnerAbility, QuestionStat
 from english_agent.models.lesson import Lesson
 from english_agent.models.plan import DayPlan, PracticeDirective
 from english_agent.models.practice import QuizQuestion
@@ -22,10 +24,11 @@ from english_agent.models.storage import (
     PracticeKind,
 )
 from english_agent.pipeline import Runtime
-from english_agent.practice import deliver_practice_to, due_practice, shuffle_options
+from english_agent.practice import _chances, deliver_practice_to, due_practice, shuffle_options
+from english_agent.practice_select import bank_from_lesson
 from english_agent.storage import Stores
 from english_agent.telegram.sender import Sender
-from fakes import fake_items, fake_practice, fake_stores
+from fakes import FakeKnowledge, fake_items, fake_practice, fake_stores
 from telegram_fake import FakeTelegram, blocked_by, fake_sender
 
 MOSCOW = ZoneInfo("Europe/Moscow")
@@ -227,6 +230,60 @@ async def test_blocked_chat_is_deactivated_and_others_still_get_their_quiz(lesso
     assert await deliver_due_practice(sender, settings(), stores, at(11)) == [("43", "quiz")]
     blocked = learners.by_chat["42"]
     assert (blocked.is_active, blocked.deactivated_reason) == (False, "blocked")
+
+
+def rated(item_key: str, text: str, difficulty: float) -> QuestionStat:
+    """A bank question calibrated at `difficulty`."""
+    return QuestionStat(
+        question_key=question_key(item_key, text),
+        item_id=1,
+        topic_id="there_is_are",
+        kind="quiz",
+        difficulty=difficulty,
+        prior=difficulty,
+        prior_source="critic",
+        answers=9,
+    )
+
+
+async def test_a_questions_chance_comes_from_the_learners_ability_and_its_difficulty(
+    stores: Stores, lesson: Lesson
+) -> None:
+    knowledge = cast(FakeKnowledge, stores.knowledge)
+    bank = bank_from_lesson(lesson, "there_is_are:core", 1)
+    easy, unrated, hard = bank.questions[:3]
+    for tagged, difficulty in ((easy, -2.0), (hard, 1.0)):
+        stat = rated(tagged.item_key, tagged.question.question, difficulty)
+        knowledge.stats[stat.question_key] = stat
+
+    chance = await _chances(stores, learner(), [bank])
+    assert chance(easy) > chance(unrated) > chance(hard)  # an unrated question starts at its topic's level
+    assert chance(easy) == pytest.approx(0.82, abs=0.01)  # a new A2 learner on an easy A2 question
+
+    knowledge.abilities[1] = LearnerAbility(overall=2.0, answers=30)
+    abler = await _chances(stores, learner(), [bank])
+    assert abler(hard) > chance(hard) and abler(hard) == pytest.approx(0.73, abs=0.01)
+
+
+@pytest.mark.parametrize(("ability", "first_two"), [(None, {-3.0, -0.5}), (3.5, {-0.5, 2.0})])
+async def test_the_quiz_asks_what_suits_the_learner(
+    stores: Stores, lesson: Lesson, ability: float | None, first_two: set[float]
+) -> None:
+    """Of today's bank a new learner first gets the two easiest questions, a strong one the two hardest."""
+    knowledge = cast(FakeKnowledge, stores.knowledge)
+    difficulty = dict(zip((q.question for q in lesson.quiz), (-3.0, -0.5, 2.0), strict=True))
+    for text, level in difficulty.items():
+        stat = rated("there_is_are:core", text, level)
+        knowledge.stats[stat.question_key] = stat
+    if ability is not None:
+        knowledge.abilities[1] = LearnerAbility(overall=ability, answers=40)
+
+    for seed in range(4):  # the choice does not hang on the shuffle
+        fake_practice(stores).deliveries.clear()
+        await deliver_due_practice(fake_sender(FakeTelegram()), settings(), stores, at(10, 5), rng=random.Random(seed))
+        [quiz] = fake_practice(stores).deliveries.values()
+        block = PracticeBlock.model_validate(quiz.payload)
+        assert {difficulty[q.question.question] for q in block.questions[:2]} == first_two
 
 
 async def test_the_plans_probe_questions_join_the_quiz(stores: Stores, lesson: Lesson) -> None:
