@@ -35,8 +35,9 @@ class DayLine(BaseModel):
 
 
 class LearnerView(BaseModel):
+    """One learner under their row id; the Telegram chat id finds a learner but is never sent back."""
+
     learner_id: int
-    chat_id: str
     cefr: str
     state: str  # "receiving", "paused", "not started", "deactivated: <reason>"
     schedule: str

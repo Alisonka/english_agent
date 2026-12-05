@@ -539,7 +539,10 @@ or "which topics would not write?" from the database instead of you writing SQL:
 | `content_runs` | shared topic content that failed, is being written or is ready, each with its run report (calls, cost, rewrites, blocking issues) |
 
 The tools only read, none takes SQL, and the connection is opened read-only, so PostgreSQL
-itself refuses a write. The server speaks stdio and reads `DATABASE_URL` from
+itself refuses a write. Their answers name a learner by row id (a chat id finds a learner but
+is never sent back); they do contain what learners wrote, such as their interests or a sentence
+quoted in a Mentor's trajectory, so point the server only at an assistant you would show the
+database to. The server speaks stdio and reads `DATABASE_URL` from
 `.env`, so it runs on your machine against the tunnel (`ssh -N -L 5432:localhost:5432 vpn`);
 Claude Code starts it from [.mcp.json](.mcp.json). `mcp` is a development dependency: the server
 image does not ship it. The agents themselves use no MCP: their tools are functions in the same

@@ -110,6 +110,7 @@ async def test_a_learner_is_found_by_id_or_chat_and_shown_with_their_latest_days
     view = await ops.learner(now, chat_id="42")
 
     assert view == await ops.learner(now, learner_id=learner_id)
+    assert "chat_id" not in view.model_dump()  # the chat id finds the learner and stays in the database
     assert (view.state, view.cefr, view.answers) == ("receiving", "A2", 2)
     assert view.current == f"{lesson.topic_id} step 1/1" and view.ability is not None
     [line] = view.days
