@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+
+import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from english_agent.watchdog import check_backup, check_tick
+from english_agent.watchdog import check_backup, check_tick, watch_backups
 
 
 class Clock:
@@ -76,3 +79,14 @@ async def test_an_unreachable_redis_is_not_reported_as_a_missing_backup() -> Non
     alerts = Alerts()
     assert await check_backup(Clock(down=True), alerts, now=HOUR, stale_hours=36)
     assert alerts.kinds == []  # the tick watchdog reports Redis
+
+
+async def test_backups_are_checked_at_start_not_only_six_hours_in() -> None:
+    """A bot restarted more often than the check interval would never report a stopped backup otherwise."""
+    alerts = Alerts()
+    watcher = asyncio.create_task(watch_backups(Clock(), alerts, stale_hours=36, interval=3600))
+    await asyncio.sleep(0)  # let it run up to its first sleep
+    watcher.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await watcher
+    assert alerts.kinds == ["no database backup"]

@@ -118,10 +118,14 @@ async def watch_backups(
     interval: float = BACKUP_CHECK_EVERY_SECONDS,
     wall_clock: Callable[[], float] = time.time,
 ) -> None:
-    """Check the newest backup's age every `interval` seconds until cancelled."""
+    """Check the newest backup's age at start and every `interval` seconds, until cancelled.
+
+    At start too: a bot restarted more often than `interval` (deploys, a crash loop) would otherwise
+    never get to its first check.
+    """
     while True:
-        await asyncio.sleep(interval)
         await check_backup(clock, alerts, wall_clock(), stale_hours)
+        await asyncio.sleep(interval)
 
 
 def main(argv: list[str]) -> int:

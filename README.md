@@ -656,13 +656,13 @@ uv run alembic revision --autogenerate -m "add a table"  # then review the gener
 ### Backups
 
 [scripts/pg_backup.sh](scripts/pg_backup.sh) writes a `pg_dump -Fc` into
-`~/backups/english_agent/`, checks that the dump lists its contents (an empty or cut-short
-one never replaces a good one) and keeps the 14 newest. With `BACKUP_REMOTE` set to an
+`~/backups/english_agent/`, checks that the archive's table of contents can be read (a dump
+that failed or came out empty never replaces a good one) and keeps the 14 newest. With `BACKUP_REMOTE` set to an
 [rclone](https://rclone.org/) remote (`s3:my-bucket/english_agent`, configured on the server)
 each dump is also copied off the server: its own disk is no backup of it. Every backup that
-went through records its time, and the bot alerts `ADMIN_CHAT_ID` when the newest one is older
-than `BACKUP_STALE_HOURS` or none was ever made, so a backup that silently stopped is not found
-on the day it is needed. The systemd user units in
+went through records its time, and the bot alerts `ADMIN_CHAT_ID` (at its start and every six
+hours) when the newest one is older than `BACKUP_STALE_HOURS` or none was ever made, so a backup
+that silently stopped is not found on the day it is needed. The systemd user units in
 [deploy/systemd/](deploy/systemd/) run it daily at 03:00:
 
 ```bash
