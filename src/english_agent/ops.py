@@ -64,7 +64,6 @@ class Ops:
         last = sent[-1] if sent else None
         return LearnerView(
             learner_id=record.id,
-            chat_id=record.telegram_chat_id,
             cefr=record.cefr,
             state=learner_state(
                 active=record.is_active,
