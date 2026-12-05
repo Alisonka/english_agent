@@ -54,7 +54,7 @@ from english_agent.models.plan import DayPlan, DayPlanRecord
 from english_agent.models.practice import QuizQuestion, TranslationGrade
 from english_agent.models.profile import LearnerProfile
 from english_agent.models.run import RunReport
-from english_agent.models.schedule import LearnerSchedule
+from english_agent.models.schedule import LearnerSchedule, local_today
 from english_agent.models.storage import (
     CORE_SLUG,
     AskedHistory,
@@ -2448,14 +2448,26 @@ class PracticeRepo:
             if delivery.completed_at is not None or len(answered) < delivery.item_count:
                 return QuizResult(learner_id=learner.id, is_correct=is_correct, completed=False)
             delivery.completed_at = now
-            # A day without a step (reviews, an exam) is a "skipped" row: its quiz is the day's only practice.
-            day_status = await session.scalar(select(LessonRow.status).where(LessonRow.id == delivery.lesson_id))
+            # The evening translation is promised only while it can still come: the day sent a step (a
+            # day of reviews or an exam is a "skipped" row), it is still that day for the learner, and
+            # the task has not gone out already (a quiz finished late).
+            day = (
+                await session.execute(
+                    select(LessonRow.status, LessonRow.lesson_date).where(LessonRow.id == delivery.lesson_id)
+                )
+            ).one()
+            translation = await session.scalar(
+                select(PracticeDeliveryRow.id).where(
+                    PracticeDeliveryRow.lesson_id == delivery.lesson_id, PracticeDeliveryRow.kind == "translation"
+                )
+            )
+            still_today = day.lesson_date == local_today(learner.timezone, now)
             return QuizResult(
                 learner_id=learner.id,
                 is_correct=is_correct,
                 completed=True,
                 results=[(QuizQuestion.model_validate(payload), correct) for payload, correct in answered],
-                translation_follows=day_status == "sent",
+                translation_follows=day.status == "sent" and translation is None and still_today,
             )
 
     async def open_translation(self, telegram_chat_id: str) -> OpenTranslationTask | None:
