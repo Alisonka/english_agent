@@ -1,0 +1,72 @@
+"""What the operator's tools answer with (`english_agent.ops`): compact views, not table rows.
+
+Nothing here is stored: each view is assembled from the tables on request.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class Overview(BaseModel):
+    """The system at a glance: who is studying, what went out, what is stuck."""
+
+    learners: dict[str, int]  # "receiving", "paused", "not started", "deactivated: <reason>" -> learners
+    receiving_by_level: dict[str, int]
+    lessons: dict[str, dict[str, int]]  # day -> lesson row status -> rows, the last three days
+    plans: dict[str, dict[str, int]]  # day -> who planned it ("agent", "fallback", "open") -> rows
+    content: dict[str, int]  # shared content by status
+    orders: dict[str, int]  # ordered remedial and contrast lessons by status
+    gradings_pending: int
+
+
+class DayLine(BaseModel):
+    """One day of one learner in one line each: what was sent and what came back."""
+
+    day: date
+    what: str  # "<topic> step 2/3", "<topic> step 1/3 (re-teach)", or the day type of a day without a step
+    status: str  # the day's row: pending, sending, sent, failed, skipped
+    error: str | None = None
+    quiz: str | None = None  # None: no quiz went out
+    translation: str | None = None  # None: no translation task went out
+
+
+class LearnerView(BaseModel):
+    learner_id: int
+    chat_id: str
+    cefr: str
+    state: str  # "receiving", "paused", "not started", "deactivated: <reason>"
+    schedule: str
+    goal: str | None
+    interests: list[str]
+    ability: float | None  # None until the first graded answer
+    answers: int
+    current: str | None  # the step sent last
+    topics: dict[str, int]  # element status -> topics
+    shaky: list[str]
+    due_reviews: int
+    focus: list[str]  # what keeps going wrong, from the current diagnosis
+    days: list[DayLine]  # the latest days, newest first
+
+
+class DayView(BaseModel):
+    """Why one learner got what they got on one day, and what they did with it."""
+
+    line: DayLine | None  # None: nothing was sent or closed that day
+    plan_state: str | None  # None: the day has no plan row
+    plan: dict[str, Any] | None  # the committed day plan: type, step, reason, cited evidence
+    trajectory: list[dict[str, Any]] | None  # a Mentor session's tool calls, results and refusals
+    evidence: list[dict[str, Any]] = Field(default_factory=list)  # what the learner did that day
+
+
+class ContentRun(BaseModel):
+    content_id: int
+    topic_id: str
+    cefr: str
+    status: str
+    attempts: int
+    error: str | None
+    run: str | None  # the content run's one-line report: calls, cost, time, rewrites, blocking issues

@@ -520,6 +520,25 @@ docker run --rm -v "$PWD/deploy/prometheus:/rules:ro" --entrypoint promtool prom
 docker compose --profile observability restart prometheus
 ```
 
+**Ask an assistant (MCP).** [ops_mcp.py](src/english_agent/ops_mcp.py) is a
+[Model Context Protocol](https://modelcontextprotocol.io/) server with the operator's read-only
+views, so an assistant on your machine answers "why did learner 17 get a review day on Tuesday?"
+or "which topics would not write?" from the database instead of you writing SQL:
+
+| Tool | Answers |
+| --- | --- |
+| `overview` | who is studying (by state and level), the last three days of lessons and plans by status, content and ordered lessons by status, gradings waiting |
+| `learner` | one learner by row id or chat id: level, state, schedule, ability, the step sent last, topics by status, due reviews, what keeps going wrong, the latest days |
+| `learner_day` | one day of one learner: the plan with its reason and cited evidence, the Mentor's session trajectory, what went out and what came back |
+| `content_runs` | shared topic content that failed, is being written or is ready, each with its run report (calls, cost, rewrites, blocking issues) |
+
+The tools only read, none takes SQL, and the connection is opened read-only, so PostgreSQL
+itself refuses a write. The server speaks stdio and reads `DATABASE_URL` from
+`.env`, so it runs on your machine against the tunnel (`ssh -N -L 5432:localhost:5432 vpn`);
+Claude Code starts it from [.mcp.json](.mcp.json). `mcp` is a development dependency: the server
+image does not ship it. The agents themselves use no MCP: their tools are functions in the same
+process, over the same database, checked by the same code.
+
 **Common tasks.**
 
 ```bash
@@ -716,6 +735,7 @@ src/english_agent/
   scenarios.py      # decision scenarios; simulator.py: synthetic learners; mentor_eval.py: the Mentor on both
 
   # the process
+  ops.py            # the operator's read-only views; ops_mcp.py: an MCP server over them
   config.py         # runtime settings (env / .env)
   planning.py       # when is what due (pure rules the scheduler applies)
   logs.py           # logging setup: text or JSON, bound context fields, trace ids
