@@ -35,6 +35,7 @@ from english_agent.config import Settings, get_settings
 from english_agent.content import content_key, worker_id
 from english_agent.day_plan import EXAM_BLOCK, REVIEW_DAY_DUE, DaySignals, exam_candidates, fallback_plan, rule_day
 from english_agent.examiner import MIN_UNSEEN, start_exam, unseen_counts
+from english_agent.feedback import FRESH, step_keyboard, unclear_items
 from english_agent.items import step_item_from
 from english_agent.logs import bind, configure_logging
 from english_agent.metrics import LEARNERS_PAUSED, LESSONS_FAILED, LESSONS_SENT
@@ -298,7 +299,9 @@ async def run_lesson_for_learner(
         await stores.lessons.start_sending(row.id, content.id, step)
         try:
             if not already_sent:
-                message_id = await sender.send_text(chat_id, render_step(step, reason))
+                message_id = await sender.send_text(
+                    chat_id, render_step(step, reason), reply_markup=step_keyboard(today)
+                )
                 await stores.lessons.add_message_id(row.id, message_id)
         except TelegramForbiddenError as error:
             log.info("chat blocked the bot, deactivating: %s", error)
@@ -520,6 +523,7 @@ async def build_fallback_plan(
         accuracy=accuracy,
         known=await stores.knowledge.known_topics(learner.id, now),
         now=now,
+        unclear=unclear_items(await stores.evidence.of_kind(learner.id, "feedback", now - FRESH)),
     )
     if course is None or not rule_days:
         return course

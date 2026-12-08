@@ -364,6 +364,8 @@ class EvidenceStore(Protocol):
 
     async def count_since(self, learner_id: int, kind: EvidenceKind, since: datetime) -> int: ...
 
+    async def of_kind(self, learner_id: int, kind: EvidenceKind, since: datetime) -> list[EvidenceRecord]: ...
+
     async def question_keys(self, learner_id: int) -> set[str]: ...
 
     async def record(
@@ -375,7 +377,7 @@ class EvidenceStore(Protocol):
         topic_id: str | None,
         payload: dict[str, Any],
         at: datetime,
-    ) -> None: ...
+    ) -> bool: ...
 
 
 class OrderStore(Protocol):
@@ -568,8 +570,8 @@ async def _add_evidence(
     question_text: str | None = None,
     question_kind: str | None = None,
     correct: bool | None = None,
-) -> None:
-    """Record one event inside the caller's transaction; a replayed `source_ref` is a no-op.
+) -> bool:
+    """Record one event inside the caller's transaction; False for a replayed `source_ref`, a no-op.
 
     The topic is the item's own (practice is cumulative: a sentence may come from an earlier topic),
     else the lesson's. A graded answer to a bank question (`question_text`, `correct`) also moves the
@@ -597,11 +599,12 @@ async def _add_evidence(
         .returning(EvidenceRow.id)
     )
     if evidence_id is None or key is None or correct is None:
-        return
+        return evidence_id is not None
     delta = await _apply_elo(session, learner_id, key, item_id, topic_id, question_kind or "quiz", correct)
     await session.execute(
         update(EvidenceRow).where(EvidenceRow.id == evidence_id).values(payload={**values, "elo": delta.model_dump()})
     )
+    return True
 
 
 async def _seed_critic_priors(session: AsyncSession, content: TopicContent) -> None:
@@ -1682,6 +1685,21 @@ class EvidenceRepo:
             rows = await session.scalars(select(key).where(EvidenceRow.learner_id == learner_id, key.is_not(None)))
             return {row for row in rows if row}
 
+    async def of_kind(self, learner_id: int, kind: EvidenceKind, since: datetime) -> list[EvidenceRecord]:
+        """The learner's evidence of one kind from `since` on (not cancelled), oldest first."""
+        async with session_scope(self._sessions) as session:
+            rows = await session.scalars(
+                select(EvidenceRow)
+                .where(
+                    EvidenceRow.learner_id == learner_id,
+                    EvidenceRow.kind == kind,
+                    EvidenceRow.occurred_at >= since,
+                    EvidenceRow.cancelled_at.is_(None),
+                )
+                .order_by(EvidenceRow.occurred_at, EvidenceRow.id)
+            )
+            return [EvidenceRecord.model_validate(row) for row in rows]
+
     async def count_since(self, learner_id: int, kind: EvidenceKind, since: datetime) -> int:
         async with session_scope(self._sessions) as session:
             count = await session.scalar(
@@ -1700,10 +1718,13 @@ class EvidenceRepo:
         topic_id: str | None,
         payload: dict[str, Any],
         at: datetime,
-    ) -> None:
-        """An event that is not an answer (a tutor question, a missed day); a replayed source_ref is a no-op."""
+    ) -> bool:
+        """An event that is not an answer (a tutor question, a missed day, a word of feedback).
+
+        False when its `source_ref` is already recorded: the replay changes nothing.
+        """
         async with session_scope(self._sessions) as session:
-            await _add_evidence(
+            return await _add_evidence(
                 session,
                 learner_id=learner_id,
                 kind=kind,
@@ -2504,6 +2525,7 @@ class PracticeRepo:
                 completed=True,
                 results=[(QuizQuestion.model_validate(payload), correct) for payload, correct in answered],
                 translation_follows=day.status == "sent" and translation is None and still_today,
+                day=day.lesson_date,
             )
 
     async def open_translation(self, telegram_chat_id: str) -> OpenTranslationTask | None:

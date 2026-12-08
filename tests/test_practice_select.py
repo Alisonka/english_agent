@@ -127,6 +127,27 @@ def test_the_question_nearest_the_target_chance_is_asked_first() -> None:
         assert {q.question.question for q in block.questions} == {"Question x1 here", "Question x3 here"}
 
 
+def test_the_aim_moves_with_what_the_learner_said_of_their_last_quiz() -> None:
+    today = _bank(1, "t:a", "x")
+    chances = dict(zip((q.question.question for q in today.questions), (0.99, 0.90, 0.40, 0.80, 0.70), strict=True))
+
+    def chance(tagged: TaggedQuestion) -> float:
+        return chances[tagged.question.question]
+
+    def first(aim: float) -> str:
+        return (
+            assemble_quiz(today, [], rng=random.Random(0), size=1, chance=chance, aim=aim)
+            .questions[0]
+            .question.question
+        )
+
+    assert (first(0.9), first(0.8), first(0.7)) == ("Question x1 here", "Question x3 here", "Question x4 here")
+    review = assemble_review_quiz(
+        [_pick(today, "due", same_topic=False)], 1, rng=random.Random(1), chance=chance, aim=0.9
+    )
+    assert [q.question.question for q in review.questions] == ["Question x1 here"]  # a day of reviews aims the same
+
+
 def test_a_question_never_asked_beats_a_better_fitting_repeat() -> None:
     today = _bank(1, "t:a", "x")
     asked = AskedHistory(questions={"t:a": {"Question x1 here"}})

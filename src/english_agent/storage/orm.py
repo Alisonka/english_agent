@@ -313,6 +313,7 @@ EVIDENCE_KINDS = (
     "tutor_question",
     "missed_day",
     "dispute",
+    "feedback",
 )
 
 
@@ -325,6 +326,8 @@ class EvidenceRow(Base):
         # Agents read "this learner's evidence since the last session", optionally for one topic.
         Index("ix_evidence_learner_id_occurred_at", "learner_id", "occurred_at"),
         Index("ix_evidence_learner_id_topic_id", "learner_id", "topic_id"),
+        # The operator's view counts what learners said across all of them, by time.
+        Index("ix_evidence_feedback", "occurred_at", postgresql_where=text("kind = 'feedback'")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

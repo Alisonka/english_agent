@@ -8,6 +8,8 @@ quiz explanations. Errors are aiogram's:
 
 from __future__ import annotations
 
+import contextlib
+
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -15,7 +17,7 @@ from aiogram.client.session.base import BaseSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError as TelegramError
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import ForceReply, InlineKeyboardMarkup, InputPollOption
 
 from english_agent.config import Settings
@@ -59,6 +61,11 @@ class Sender:
         self, chat_id: str, message_id: int, text: str, *, reply_markup: InlineKeyboardMarkup | None = None
     ) -> None:
         await self.bot.edit_message_text(text=text, chat_id=chat_id, message_id=message_id, reply_markup=reply_markup)
+
+    async def clear_markup(self, chat_id: str, message_id: int) -> None:
+        """Take the buttons off a message; one Telegram no longer lets the bot edit keeps them."""
+        with contextlib.suppress(TelegramBadRequest):
+            await self.bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
 
     async def send_poll(
         self, chat_id: str, question: str, options: list[str], *, correct_option: int, explanation: str

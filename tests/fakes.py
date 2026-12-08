@@ -758,6 +758,7 @@ class FakePractice:
             completed=True,
             results=[(p.question, self.poll_answers[(p.id, telegram_chat_id)]) for p in answered],
             translation_follows=day is not None and day.status == "sent" and not translated and still_today,
+            day=day.lesson_date if day is not None else None,
         )
 
     async def silent_days(self, learner_id: int, before: date, *, limit: int) -> list[SilentDay]:
@@ -937,9 +938,9 @@ class FakeEvidence:
         topic_id: str | None,
         payload: dict[str, Any],
         at: datetime,
-    ) -> None:
+    ) -> bool:
         if any(r.source_ref == source_ref for r in self.records):
-            return
+            return False
         self.records.append(
             EvidenceRecord.model_validate(
                 {
@@ -956,6 +957,11 @@ class FakeEvidence:
                 }
             )
         )
+        return True
+
+    async def of_kind(self, learner_id: int, kind: str, since: datetime) -> list[EvidenceRecord]:
+        mine = [r for r in self.records if r.learner_id == learner_id and r.kind == kind and r.occurred_at >= since]
+        return sorted((r for r in mine if r.cancelled_at is None), key=lambda r: (r.occurred_at, r.id))
 
     async def topic_answers(self, learner_id: int, topic_ids: list[str]) -> dict[str, tuple[int, int]]:
         counts: dict[str, tuple[int, int]] = {}

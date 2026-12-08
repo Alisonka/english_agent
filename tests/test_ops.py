@@ -16,7 +16,7 @@ from english_agent import ops_mcp
 from english_agent.config import Settings
 from english_agent.items import core_item_from_lesson
 from english_agent.models.lesson import Lesson
-from english_agent.models.ops import DayView, Overview
+from english_agent.models.ops import DayView, FeedbackView, Overview
 from english_agent.models.plan import DayPlan
 from english_agent.models.run import RunReport
 from english_agent.models.schedule import local_today
@@ -155,6 +155,44 @@ async def test_content_runs_come_with_their_report(sessions: SessionFactory) -> 
     assert await make_ops(sessions).content_runs("ready", 10) == []
 
 
+async def test_feedback_is_counted_by_word_by_step_and_by_topic_asked_about(sessions: SessionFactory) -> None:
+    learners, evidence = LearnerRepo(sessions), EvidenceRepo(sessions)
+    now = datetime.now(UTC)
+    ids = [(await learners.get_or_create(chat, "A2")).id for chat in ("41", "42", "43")]
+
+    async def said(learner_id: int, about: str, value: str, lesson_id: int, item_key: str | None = None) -> None:
+        payload = {"about": about, "value": value, "lesson_id": lesson_id, "item_key": item_key}
+        ref = f"feedback:{about}:{lesson_id}"
+        await evidence.record(learner_id, "feedback", source_ref=ref, topic_id=None, payload=payload, at=now)
+
+    async def asked(learner_id: int, topic: str | None, number: int) -> None:
+        ref = f"tutor:{learner_id}:{number}"
+        await evidence.record(learner_id, "tutor_question", source_ref=ref, topic_id=topic, payload={}, at=now)
+
+    await said(ids[0], "quiz", "hard", 1)
+    await said(ids[1], "quiz", "hard", 2)
+    await said(ids[2], "quiz", "ok", 3)
+    await said(ids[0], "step", "unclear", 1, "there_is_are:plural")
+    await said(ids[1], "step", "unclear", 2, "there_is_are:plural")
+    await said(ids[2], "step", "clear", 3, "there_is_are:plural")
+    await said(ids[2], "step", "clear", 4, "there_is_are:singular")
+    for number in range(2):  # one learner asking twice is one learner
+        await asked(ids[0], "articles_a_an", number)
+    await asked(ids[1], "articles_a_an", 0)
+    await asked(ids[1], "be_present", 1)
+    await asked(ids[2], None, 0)  # a question about no topic
+
+    view = await make_ops(sessions).feedback(now + timedelta(minutes=1), days=1)
+
+    assert view.quizzes == {"hard": 2, "ok": 1}
+    assert [(step.item_key, step.clear, step.unclear) for step in view.steps] == [
+        ("there_is_are:plural", 1, 2),
+        ("there_is_are:singular", 1, 0),
+    ]
+    assert view.asked_about == {"articles_a_an": 2, "be_present": 1}
+    assert (await make_ops(sessions).feedback(now + timedelta(days=2), days=1)).quizzes == {}  # a later window
+
+
 async def test_the_views_connection_cannot_write(database_url: str) -> None:
     engine = make_engine(Settings(_env_file=None, database_url=database_url), read_only=True)
     try:
@@ -196,6 +234,10 @@ class StubOps:
     async def learner(self, now: datetime, *, learner_id: int | None = None, chat_id: str | None = None) -> Any:
         raise NotFound(f"no learner with learner_id={learner_id} chat_id={chat_id}")
 
+    async def feedback(self, now: datetime, days: int) -> FeedbackView:
+        self.asked.append(("feedback", days))
+        return FeedbackView(since=date(2026, 11, 1), quizzes={"hard": 1}, steps=[], asked_about={})
+
 
 async def test_the_mcp_server_serves_the_views_as_read_only_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     stub = StubOps()
@@ -207,7 +249,7 @@ async def test_the_mcp_server_serves_the_views_as_read_only_tools(monkeypatch: p
     monkeypatch.setattr(ops_mcp, "open_ops", open_stub)
     async with Client(ops_mcp.mcp, raise_exceptions=True) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        assert set(tools) == {"overview", "learner", "learner_day", "content_runs"}
+        assert set(tools) == {"overview", "learner", "learner_day", "content_runs", "feedback"}
         assert "ctx" not in tools["learner_day"].input_schema["properties"]  # the model names a learner and a day
 
         seen = await client.call_tool("overview", {})
@@ -216,8 +258,11 @@ async def test_the_mcp_server_serves_the_views_as_read_only_tools(monkeypatch: p
         day = await client.call_tool("learner_day", {"learner_id": 7, "day": "2026-11-03"})
         assert day.structured_content is not None and day.structured_content["plan"] == {"day_type": "new_topic"}
         await client.call_tool("content_runs", {"limit": 1000})
+        said = await client.call_tool("feedback", {"days": 1000})
+        assert said.structured_content is not None and said.structured_content["quizzes"] == {"hard": 1}
 
-    assert stub.asked == [(7, date(2026, 11, 3)), ("failed", 100)]  # the day is parsed, the limit is capped
+    # The day is parsed, the limits are capped.
+    assert stub.asked == [(7, date(2026, 11, 3)), ("failed", 100), ("feedback", 365)]
 
     async with Client(ops_mcp.mcp) as client:  # what the assistant is told when it asks for what is not there
         missing = await client.call_tool("learner", {"learner_id": 999})

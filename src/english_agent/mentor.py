@@ -38,7 +38,7 @@ from english_agent.examiner import MIN_UNSEEN, unseen_counts
 from english_agent.llm import ChatLLM, LLMError, LLMWriteError, ToolCall, tool_schema
 from english_agent.llm.agent_loop import Budget, Finish, MeteredLLM, ToolError, run_subagent, run_tool_loop
 from english_agent.mentor_memory import write_dossier
-from english_agent.mentor_triggers import session_reasons
+from english_agent.mentor_triggers import evidence_outcome, session_reasons
 from english_agent.metrics import MENTOR_COST, MENTOR_SESSIONS, MENTOR_STEPS, POLICY_REFUSALS
 from english_agent.models.content_order import ContentBrief
 from english_agent.models.curriculum import all_topics, load_curriculum
@@ -370,7 +370,7 @@ class _Session:
                 "kind": row.kind,
                 "topic": row.topic_id,
                 "at": f"{row.occurred_at:%Y-%m-%d %H:%M}",
-                "outcome": row.payload.get("verdict", row.payload.get("is_correct")),
+                "outcome": evidence_outcome(row),
                 "cancelled": row.cancelled_at is not None,
             }
             for row in rows[-MAX_FRESH:]

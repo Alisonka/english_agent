@@ -49,7 +49,8 @@ SCHEMA_VERSIONS: dict[str, int] = {
     "error_record": 2,  # v2: cancelled_at (overturned by the Arbiter)
     # One learner event that agent decisions cite; v2: payload question_key and elo;
     # v3: a missed_day's payload (day, streak: the run of unanswered days it ends).
-    "evidence_record": 3,
+    # v4: the feedback kind (about a quiz or a step, the learner's word, lesson_id, the step's item_key).
+    "evidence_record": 4,
     # Mastery estimates (models/knowledge.py, english_agent/knowledge.py).
     "learner_ability": 1,
     "question_stat": 1,

@@ -124,6 +124,7 @@ def _pick_questions(
     used: set[str],
     rng: random.Random,
     chance: Chance | None = None,
+    aim: float = TARGET_SUCCESS,
 ) -> list[AssembledQuestion]:
     pool = [q for q in (bank.own_questions if own_only else bank.questions) if q.question.question not in used]
     unasked = [q for q in pool if q.question.question not in asked.get(q.item_key, set())]
@@ -131,8 +132,8 @@ def _pick_questions(
     rng.shuffle(unasked)
     rng.shuffle(repeats)
     if chance is not None:  # nearest the target first; the shuffle above decides between equals
-        unasked.sort(key=lambda q: abs(chance(q) - TARGET_SUCCESS))
-        repeats.sort(key=lambda q: abs(chance(q) - TARGET_SUCCESS))
+        unasked.sort(key=lambda q: abs(chance(q) - aim))
+        repeats.sort(key=lambda q: abs(chance(q) - aim))
     chosen = (unasked + repeats)[:count]
     for tagged in chosen:
         used.add(tagged.question.question)
@@ -152,12 +153,14 @@ def assemble_quiz(
     rng: random.Random | None = None,
     size: int | None = None,
     chance: Chance | None = None,
+    aim: float = TARGET_SUCCESS,
 ) -> PracticeBlock:
     """Two questions on today's step and one per planned pick, at least `DAILY_QUIZ_SIZE` in all.
 
     A short plan (a first topic without reviews) is filled from today's bank, then from the picks'.
     `size` (the day plan's) replaces that total: the quiz is filled up to it or cut down to it.
-    With `chance`, each bank gives the question nearest `TARGET_SUCCESS` for this learner first.
+    With `chance`, each bank gives the question nearest `aim` for this learner first: `TARGET_SUCCESS`,
+    moved by what the learner said about their last quiz (`feedback.quiz_aim`).
     """
     history = asked.questions if asked is not None else {}
     rng = rng or random.Random()
@@ -168,7 +171,7 @@ def assemble_quiz(
     def take(index: int, count: int) -> list[AssembledQuestion]:
         bank, source, reason, own_only = sources[index]
         return _pick_questions(
-            bank, count, source, reason, own_only=own_only, asked=history, used=used, rng=rng, chance=chance
+            bank, count, source, reason, own_only=own_only, asked=history, used=used, rng=rng, chance=chance, aim=aim
         )
 
     chosen = take(0, TODAY_QUESTIONS)
@@ -192,6 +195,7 @@ def assemble_review_quiz(
     asked: AskedHistory | None = None,
     rng: random.Random | None = None,
     chance: Chance | None = None,
+    aim: float = TARGET_SUCCESS,
 ) -> PracticeBlock:
     """A quiz of a day without a step: up to `size` questions, one per pick in turn, best picks first."""
     history = asked.questions if asked is not None else {}
@@ -203,7 +207,16 @@ def assemble_review_quiz(
         for pick, bank in picks:
             if len(chosen) < size:
                 chosen += _pick_questions(
-                    bank, 1, pick.source, pick.reason, own_only=True, asked=history, used=used, rng=rng, chance=chance
+                    bank,
+                    1,
+                    pick.source,
+                    pick.reason,
+                    own_only=True,
+                    asked=history,
+                    used=used,
+                    rng=rng,
+                    chance=chance,
+                    aim=aim,
                 )
         if len(chosen) == before:
             break

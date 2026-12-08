@@ -16,7 +16,8 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from english_agent.config import Settings
-from english_agent.models.ops import ContentRun, DayView, LearnerView, Overview
+from english_agent.mentor_triggers import evidence_outcome
+from english_agent.models.ops import ContentRun, DayView, FeedbackView, LearnerView, Overview
 from english_agent.models.storage import LearnerRecord
 from english_agent.profile import current_reflection
 from english_agent.srs import make_scheduler
@@ -42,6 +43,9 @@ class Ops:
 
     async def content_runs(self, status: str, limit: int) -> list[ContentRun]:
         return await self.views.content_runs(status, limit)
+
+    async def feedback(self, now: datetime, days: int) -> FeedbackView:
+        return await self.views.feedback(now - timedelta(days=days))
 
     async def _learner(self, learner_id: int | None, chat_id: str | None) -> LearnerRecord:
         if learner_id is not None:
@@ -105,7 +109,7 @@ class Ops:
                     "kind": row.kind,
                     "topic": row.topic_id,
                     "at": f"{row.occurred_at.astimezone(start.tzinfo):%H:%M}",
-                    "outcome": row.payload.get("verdict", row.payload.get("is_correct")),
+                    "outcome": evidence_outcome(row),
                     "cancelled": row.cancelled_at is not None,
                 }
                 for row in await self.evidence.since(record.id, start)

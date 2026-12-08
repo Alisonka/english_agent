@@ -96,14 +96,16 @@ def fallback_plan(
     known: Iterable[str],
     now: datetime,
     signals: DaySignals | None = None,
+    unclear: Collection[str] = (),
 ) -> DayPlan | None:
     """The deterministic plan for `day`, or None once the level's course is finished.
 
     Without `signals` it is the course's next step alone (what content to write ahead, what a
-    re-teach owes); with them a rule day may come first.
+    re-teach owes); with them a rule day may come first. `unclear`: the item keys of steps the
+    learner said were not clear, each owed a re-teach.
     """
     frontier = set(graph.frontier(frontier_known(graph, cefr, progress, known), cefr=cefr))
-    nxt = next_step(curriculum, progress, skipped, accuracy, frontier=frontier)
+    nxt = next_step(curriculum, progress, skipped, accuracy, frontier=frontier, unclear=unclear)
     if nxt is None:
         return None
     course = plan_from_step(learner_id, day, nxt, now)

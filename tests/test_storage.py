@@ -521,6 +521,22 @@ async def test_quiz_answers_are_evidence_once(sessions: SessionFactory, lesson: 
     assert all(e.source_ref.startswith("quiz_answer:") for e in evidence)
 
 
+async def test_a_word_of_feedback_is_evidence_recorded_once(sessions: SessionFactory) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    evidence = EvidenceRepo(sessions)
+    at = datetime(2026, 11, 3, 12, 0, tzinfo=UTC)
+    word: dict[str, Any] = {"topic_id": None, "payload": {"about": "quiz", "value": "hard"}, "at": at}
+
+    assert await evidence.record(learner.id, "feedback", source_ref="feedback:quiz:1", **word) is True
+    assert await evidence.record(learner.id, "feedback", source_ref="feedback:quiz:1", **word) is False
+    await evidence.record(learner.id, "tutor_question", source_ref="tutor:1", topic_id=None, payload={}, at=at)
+
+    [row] = await evidence.of_kind(learner.id, "feedback", at)
+    assert (row.kind, row.payload["value"]) == ("feedback", "hard")
+    assert await evidence.of_kind(learner.id, "feedback", at + timedelta(seconds=1)) == []
+    assert await evidence.of_kind(learner.id + 1, "feedback", at) == []
+
+
 async def test_invalid_citations_name_every_id_that_cannot_back_a_decision(sessions: SessionFactory) -> None:
     learner = await LearnerRepo(sessions).get_or_create("42", "A2")
     other = await LearnerRepo(sessions).get_or_create("43", "A2")

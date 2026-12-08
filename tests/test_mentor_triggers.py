@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from english_agent.mentor_triggers import is_correct, session_reasons
+from english_agent.mentor_triggers import evidence_outcome, is_correct, session_reasons
 from english_agent.models.storage import EvidenceRecord
 from english_agent.topic_graph import default_graph
 
@@ -40,6 +40,17 @@ def test_an_ordinary_day_needs_no_session() -> None:
 def test_repeated_failure() -> None:
     rows = [answer("be_present", False), answer("be_present", False), answer("be_present", True)]
     assert reasons(rows, {"be_present"}) == ["repeated_failure"]
+
+
+def test_a_quiz_the_learner_called_too_hard_is_worth_a_session() -> None:
+    def word(about: str, value: str, **changes: Any) -> EvidenceRecord:
+        return answer("be_present", True, kind="feedback", payload={"about": about, "value": value}, **changes)
+
+    assert reasons([word("quiz", "hard")], {"be_present"}) == ["found_it_hard"]
+    assert reasons([word("quiz", "easy"), word("quiz", "ok"), word("step", "unclear")], {"be_present"}) == []
+    assert reasons([word("quiz", "hard", cancelled_at=AT)], {"be_present"}) == []
+    assert evidence_outcome(word("quiz", "hard")) == "quiz: hard"
+    assert evidence_outcome(answer("be_present", False)) is False
 
 
 def test_a_suspected_gap_is_a_struggle_with_an_unknown_prerequisite() -> None:
