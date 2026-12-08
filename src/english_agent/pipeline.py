@@ -144,7 +144,9 @@ async def ensure_content(
     log.info("topic %s (%s) run: %s", topic.id, cefr, session.report.summary())
     if session.content is None:
         reason = session.report.error or "the topic could not be written"
-        return await stores.contents.fail(record.id, reason, run=session.report)
+        # A run the model's absence ended before its first call is no attempt at the topic: an outage
+        # or a spent budget must not use up the attempts after which a topic is skipped for good.
+        return await stores.contents.fail(record.id, reason, run=session.report, attempted=not session.never_started)
     return await stores.contents.finish(record.id, session.content, run=session.report)
 
 

@@ -30,6 +30,11 @@ JOB_WAIT_SECONDS = Histogram(
 LLM_TOKENS = Counter("english_agent_llm_tokens_total", "Claude API tokens", ["model", "kind"])
 LLM_COST = Counter("english_agent_llm_cost_usd_total", "Estimated Claude API cost in USD", ["model"])
 LLM_ERRORS = Counter("english_agent_llm_errors_total", "Claude API calls that failed after SDK retries", ["kind"])
+LLM_BUDGET_REFUSALS = Counter(
+    "english_agent_llm_budget_refusals_total", "Model calls not made: the day's budget was reached", ["scope"]
+)
+for _scope in ("background", "interactive"):  # born at zero: the alert fires on the first refusal
+    LLM_BUDGET_REFUSALS.labels(_scope)
 TELEGRAM_REQUESTS = Counter(
     "english_agent_telegram_requests_total", "Bot API requests, by method and outcome", ["method", "outcome"]
 )

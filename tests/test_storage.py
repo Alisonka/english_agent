@@ -763,6 +763,21 @@ async def test_failed_content_cools_down_then_retries_until_exhausted(sessions: 
     assert await contents.unavailable_topics("A2", 1, "other-key", max_attempts=2) == set()
 
 
+async def test_a_run_that_never_reached_the_model_is_not_one_of_the_topics_attempts(sessions: SessionFactory) -> None:
+    contents = LessonContentRepo(sessions)
+    _, content_id, _ = await claim(contents, "a", AT, max_attempts=1)
+    for round_ in range(1, 4):  # a day without the model: as many tries as it takes, none of them counted
+        waited = await contents.fail(content_id, "LLMBudgetExceeded", attempted=False)
+        assert (waited.status, waited.attempts) == ("failed", 0)
+        assert (await claim(contents, "b", AT + round_ * STALE - timedelta(minutes=1), max_attempts=1))[0] == "busy"
+        outcome, _, attempts = await claim(contents, "b", AT + round_ * STALE + timedelta(minutes=1), max_attempts=1)
+        assert (outcome, attempts) == ("claimed", 1)
+    assert await contents.unavailable_topics("A2", 1, "key", max_attempts=1) == set()
+
+    await contents.fail(content_id, "the Critic rejected step 2")  # a real attempt, and the last one
+    assert (await claim(contents, "c", AT + 9 * STALE, max_attempts=1))[0] == "exhausted"
+
+
 async def test_a_late_failure_does_not_undo_finished_content(sessions: SessionFactory, lesson: Lesson) -> None:
     contents = LessonContentRepo(sessions)
     _, content_id, _ = await claim(contents, "a", AT)

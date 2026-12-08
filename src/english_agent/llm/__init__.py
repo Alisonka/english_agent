@@ -10,11 +10,13 @@ from english_agent.llm.base import (
     Usage,
 )
 from english_agent.llm.forced_tool import LLMWriteError, submit_model, tool_schema
+from english_agent.llm.spend import LLMBudgetExceeded
 
 __all__ = [
     "AnthropicLLM",
     "AssistantTurn",
     "ChatLLM",
+    "LLMBudgetExceeded",
     "LLMError",
     "LLMRejected",
     "LLMStopped",
