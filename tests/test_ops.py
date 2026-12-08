@@ -247,6 +247,7 @@ async def test_the_mcp_server_serves_the_views_as_read_only_tools(monkeypatch: p
         yield stub
 
     monkeypatch.setattr(ops_mcp, "open_ops", open_stub)
+    monkeypatch.setattr(ops_mcp, "get_settings", lambda: Settings(_env_file=None, database_url="postgresql://x/y"))
     async with Client(ops_mcp.mcp, raise_exceptions=True) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         assert set(tools) == {"overview", "learner", "learner_day", "content_runs", "feedback"}
@@ -269,3 +270,26 @@ async def test_the_mcp_server_serves_the_views_as_read_only_tools(monkeypatch: p
         assert missing.is_error and "no learner with learner_id=999" in missing.content[0].text
         bad_day = await client.call_tool("learner_day", {"learner_id": 7, "day": "вчера"})
         assert bad_day.is_error and "Invalid isoformat" in bad_day.content[0].text
+
+
+async def test_the_server_starts_without_a_database_and_says_what_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ops_mcp, "get_settings", lambda: Settings(_env_file=None, database_url=""))
+
+    async with Client(ops_mcp.mcp) as client:  # it used to die here, before it could say anything
+        assert {tool.name for tool in (await client.list_tools()).tools} >= {"overview", "learner"}
+        answer = await client.call_tool("overview", {})
+
+    assert answer.is_error and "DATABASE_URL is not set" in answer.content[0].text
+    assert "ssh -N -L 5432:localhost:5432 vpn" in answer.content[0].text
+
+
+async def test_a_closed_tunnel_is_named_without_the_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    nowhere = "postgresql+psycopg://english_agent:s3cret@127.0.0.1:1/english_agent"  # nothing listens on port 1
+    monkeypatch.setattr(ops_mcp, "get_settings", lambda: Settings(_env_file=None, database_url=nowhere))
+
+    async with Client(ops_mcp.mcp) as client:
+        answer = await client.call_tool("content_runs", {})
+
+    text_ = answer.content[0].text
+    assert answer.is_error and "The database does not answer" in text_ and "Is the tunnel open?" in text_
+    assert "s3cret" not in text_
