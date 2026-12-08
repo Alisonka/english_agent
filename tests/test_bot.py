@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, time
 from typing import Any
 
 import pytest
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
+from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText, SendMessage
 
 from conftest import lesson_payload
 from english_agent.bot import handlers
@@ -14,11 +14,14 @@ from english_agent.bot.app import build_dispatcher
 from english_agent.bot.deps import BotDeps
 from english_agent.bot.handlers import (
     DISPUTED,
+    FEEDBACK_THANKS,
     NEXT_LESSON_SOON,
     NEXT_LESSON_TODAY,
     NEXT_LESSON_TOMORROW,
     NO_PLAN_YET,
     RESUMED,
+    UNCLEAR_AGAIN,
+    UNCLEAR_ASK,
     parse_interests,
 )
 from english_agent.config import Settings
@@ -34,7 +37,7 @@ from english_agent.paths import available_cefr_levels
 from english_agent.pipeline import resolve_cefr
 from english_agent.storage import Stores
 from english_agent.telegram.sender import Sender
-from fakes import FakeLearners, FakePractice, FakeProfiles, fake_practice, fake_profiles, fake_stores
+from fakes import FakeEvidence, FakeLearners, FakePractice, FakeProfiles, fake_practice, fake_profiles, fake_stores
 from samples import QUIZ
 from telegram_fake import FakeTelegram, fake_bot, update
 
@@ -387,6 +390,55 @@ async def test_quiz_summary_comes_after_the_last_answer_and_refreshes_the_profil
     assert ("quiz", "It is milk in the fridge.", "There is milk in the fridge.") in practice.errors
     [record] = fake_profiles(stores).versions[1]
     assert record.profile.cefr == "A2"
+
+
+def words(stores: Stores) -> list[tuple[str, str]]:
+    """What the learner said with the feedback buttons, as (about, word)."""
+    evidence = stores.evidence
+    assert isinstance(evidence, FakeEvidence)
+    return [
+        (str(row.payload["about"]), str(row.payload["value"])) for row in evidence.records if row.kind == "feedback"
+    ]
+
+
+async def test_the_quiz_result_asks_how_hard_it_was_and_takes_the_first_word() -> None:
+    stores, _ = await practice_stores()
+    bot = Harness(stores)
+    for poll, option in (("p0", 1), ("p1", 0), ("p2", 1)):
+        await bot.vote(poll, option)
+    [summary] = bot.telegram.of(SendMessage)
+    assert [button.callback_data for button in summary.reply_markup.inline_keyboard[0]] == [
+        "fb:quiz:2026-11-06:easy",
+        "fb:quiz:2026-11-06:ok",
+        "fb:quiz:2026-11-06:hard",
+    ]
+
+    await bot.tap("fb:quiz:2026-11-06:hard")
+
+    assert words(stores) == [("quiz", "hard")]
+    assert bot.telegram.of(AnswerCallbackQuery)[-1].text == FEEDBACK_THANKS["quiz", "hard"]
+    [cleared] = bot.telegram.of(EditMessageReplyMarkup)  # the buttons go away with the first press
+    assert (cleared.message_id, cleared.reply_markup) == (7, None)
+
+    await bot.tap("fb:quiz:2026-11-06:easy")  # a second press, from a copy of the buttons still on a screen
+
+    assert words(stores) == [("quiz", "hard")] and bot.telegram.of(AnswerCallbackQuery)[-1].text is None
+
+
+async def test_an_unclear_step_is_answered_with_what_happens_next() -> None:
+    stores, _ = await practice_stores()
+    bot = Harness(stores)
+
+    await bot.tap("fb:step:2026-11-06:unclear")
+
+    assert words(stores) == [("step", "unclear")]
+    assert bot.telegram.texts == [f"{UNCLEAR_AGAIN} {UNCLEAR_ASK}"]
+
+    await bot.tap("fb:step:2026-11-06:unclear")
+    await bot.tap("fb:step:2026-11-07:unclear")  # a day the learner has no lesson on
+    await bot.tap("fb:step:2026-11-06:hard")  # not a word on a step
+
+    assert words(stores) == [("step", "unclear")] and len(bot.telegram.texts) == 1
 
 
 async def test_retracted_vote_is_ignored() -> None:

@@ -12,7 +12,7 @@ from aiogram.methods import SendMessage, SendPoll
 from sqlalchemy.exc import SQLAlchemyError
 
 from conftest import topic_content_payload
-from english_agent import pipeline
+from english_agent import feedback, pipeline
 from english_agent.config import Settings
 from english_agent.content import content_key
 from english_agent.day_plan import REVIEW_DAY_DUE, REVIEW_DAY_QUIZ
@@ -999,6 +999,29 @@ async def test_a_checkpoint_exam_comes_before_a_new_topic_once_a_block_has_settl
 
     assert await _day_type(stores, learner, checkpoint + timedelta(days=1)) == "new_topic"
     assert len(generated) == 4 and len(exams.exams) == 1  # one exam a week at most
+
+
+async def test_a_step_asks_whether_it_was_clear_and_an_unclear_one_is_explained_again(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram
+) -> None:
+    stores, learners, _ = fake_stores()
+    learner = started(learners)
+    await run_tick(stores, msk(9, 0))
+    [step] = telegram.of(SendMessage)
+    assert [button.callback_data for button in step.reply_markup.inline_keyboard[0]] == [
+        f"fb:step:{START.isoformat()}:clear",
+        f"fb:step:{START.isoformat()}:unclear",
+    ]
+    assert await feedback.take(stores, learner, "step", START, "unclear", msk(10)) is not None
+    second, third = START + timedelta(days=1), START + timedelta(days=2)
+
+    await run_tick(stores, msk(9, 0, second))
+
+    assert await _day_type(stores, learner, second) == "reteach"  # no wrong answer was needed
+    await run_tick(stores, msk(9, 0, third))
+    assert await _day_type(stores, learner, third) == "continue_topic"  # explained again once, then on
+    steps = await stores.lessons.sent_steps(learner.id, "A2")
+    assert [(sent_step.step_index, sent_step.variant) for sent_step in steps] == [(1, "main"), (1, "alt"), (2, "main")]
 
 
 # --- exams -------------------------------------------------------------------------

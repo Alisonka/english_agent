@@ -6,17 +6,18 @@ Nothing a job needs lives here, and nothing here writes.
 from __future__ import annotations
 
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import func, select
 
-from english_agent.models.ops import ContentRun, DayLine, Overview
+from english_agent.models.ops import ContentRun, DayLine, FeedbackView, Overview, StepFeedback
 from english_agent.models.practice import TranslationGrade
 from english_agent.models.run import RunReport
 from english_agent.storage.db import SessionFactory, session_scope
 from english_agent.storage.orm import (
     ContentOrderRow,
     DayPlanRow,
+    EvidenceRow,
     LearnerRow,
     LessonContentRow,
     LessonRow,
@@ -153,6 +154,40 @@ class OpsRepo:
                         line.translation = _translation(answers.get(delivery.id))
                 lines.append(line)
             return lines
+
+    async def feedback(self, since: datetime, *, limit: int = 20) -> FeedbackView:
+        """What learners said since `since`: quiz difficulty, the steps called unclear, the topics asked about."""
+        about, value = EvidenceRow.payload["about"].astext, EvidenceRow.payload["value"].astext
+        item_key = EvidenceRow.payload["item_key"].astext
+        said = (EvidenceRow.kind == "feedback", EvidenceRow.occurred_at >= since, EvidenceRow.cancelled_at.is_(None))
+        unclear = func.count().filter(value == "unclear")
+        learners = func.count(func.distinct(EvidenceRow.learner_id))
+        async with session_scope(self._sessions) as session:
+            quizzes = await session.execute(select(value, func.count()).where(*said, about == "quiz").group_by(value))
+            steps = await session.execute(
+                select(item_key, func.count().filter(value == "clear"), unclear)
+                .where(*said, about == "step", item_key.is_not(None))
+                .group_by(item_key)
+                .order_by(unclear.desc(), item_key)
+                .limit(limit)
+            )
+            asked = await session.execute(
+                select(EvidenceRow.topic_id, learners)
+                .where(
+                    EvidenceRow.kind == "tutor_question",
+                    EvidenceRow.occurred_at >= since,
+                    EvidenceRow.topic_id.is_not(None),
+                )
+                .group_by(EvidenceRow.topic_id)
+                .order_by(learners.desc(), EvidenceRow.topic_id)
+                .limit(limit)
+            )
+            return FeedbackView(
+                since=since.date(),
+                quizzes={word: count for word, count in quizzes if word is not None},
+                steps=[StepFeedback(item_key=key, clear=clear, unclear=bad) for key, clear, bad in steps],
+                asked_about={topic: count for topic, count in asked if topic is not None},
+            )
 
     async def content_runs(self, status: str, limit: int) -> list[ContentRun]:
         """The latest shared content rows in `status`, with each one's run report in a line."""

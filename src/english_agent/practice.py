@@ -8,7 +8,7 @@ claimed and is not retried (a duplicate quiz is worse than a missing one).
 What a block asks besides today's step is the Planner's choice (`planner.py`) from the learner's
 own cards: due reviews, weak items, what went wrong in the morning's quiz; questions asked in the
 last `ASKED_WINDOW` are avoided while a bank has others, and among the rest a quiz takes the ones
-whose difficulty suits this learner's ability (`_chances`).
+whose difficulty suits this learner's ability (`_chances`) and what they said about their last quiz.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from aiogram.types import ForceReply
 from sqlalchemy.exc import SQLAlchemyError
 
 from english_agent.config import Settings
+from english_agent.feedback import FRESH, quiz_aim
 from english_agent.items import core_item_from_lesson, step_item_from
 from english_agent.knowledge import probability, question_key, start_ability, start_difficulty, topic_meta
 from english_agent.logs import bind
@@ -336,7 +337,10 @@ async def deliver_practice_for(
         chosen = await _banks_for(stores, learner, day, picks, len(picks), lambda bank: bool(bank.own_questions))
         chosen += await _banks_for(stores, learner, day, plan.reviews, slots, lambda bank: bool(bank.own_questions))
         chance = await _chances(stores, learner, [today_bank, *(bank for _, bank in chosen)])
-        assembled = assemble_quiz(today_bank, chosen, asked=asked, rng=rng, size=directive.quiz_size, chance=chance)
+        aim = quiz_aim(await stores.evidence.of_kind(learner.id, "feedback", now - FRESH))
+        assembled = assemble_quiz(
+            today_bank, chosen, asked=asked, rng=rng, size=directive.quiz_size, chance=chance, aim=aim
+        )
         block = await _with_probes(stores, learner, directive, assembled)
         item_count = len(block.questions)
     else:
@@ -415,7 +419,8 @@ async def deliver_review_day(
             picks.append((pick, bank))
     asked = await stores.practice.asked(learner.id, now - ASKED_WINDOW)
     chance = await _chances(stores, learner, [bank for _, bank in picks])
-    quiz = assemble_review_quiz(picks, size, asked=asked, rng=rng, chance=chance)
+    aim = quiz_aim(await stores.evidence.of_kind(learner.id, "feedback", now - FRESH))
+    quiz = assemble_review_quiz(picks, size, asked=asked, rng=rng, chance=chance, aim=aim)
     block = await _with_probes(stores, learner, directive, quiz)
     chat_id = learner.telegram_chat_id
     if not block.questions:

@@ -63,6 +63,21 @@ class DayView(BaseModel):
     evidence: list[dict[str, Any]] = Field(default_factory=list)  # what the learner did that day
 
 
+class StepFeedback(BaseModel):
+    item_key: str  # <topic>:<step slug>
+    clear: int
+    unclear: int
+
+
+class FeedbackView(BaseModel):
+    """What learners said with the feedback buttons since a day, and where their questions gather."""
+
+    since: date
+    quizzes: dict[str, int]  # "easy", "ok", "hard" -> quizzes called that
+    steps: list[StepFeedback]  # the steps most often called unclear first
+    asked_about: dict[str, int]  # topic -> learners who asked the tutor about it, the most asked first
+
+
 class ContentRun(BaseModel):
     content_id: int
     topic_id: str

@@ -25,6 +25,7 @@ from aiogram.types import (
     PollAnswer,
 )
 
+from english_agent import feedback
 from english_agent.bot.deps import BotDeps
 from english_agent.content import content_key
 from english_agent.grading import DISPUTE_PREFIX, GRADING
@@ -77,6 +78,16 @@ GOALS: dict[LearnerGoal, str] = {
     "exam": "Подготовка к экзамену",
     "general": "Для себя",
 }
+# What the bot answers to a word of feedback: a toast, so the chat stays clean.
+FEEDBACK_THANKS = {
+    ("quiz", "easy"): "Учту: дальше вопросы будут посложнее.",
+    ("quiz", "ok"): "Отлично, так и продолжим.",
+    ("quiz", "hard"): "Учту: дальше вопросы будут попроще.",
+    ("step", "clear"): "Отлично!",
+    ("step", "unclear"): "Принято.",
+}
+UNCLEAR_AGAIN = "Объясню это ещё раз, другими словами и на других примерах, в одном из ближайших уроков."
+UNCLEAR_ASK = "Если вопрос конкретный, спроси сейчас: /ask и сам вопрос."
 BAD_INTERESTS = (
     "Напиши через запятую, о чём тебе интересно, например: /interests футбол, IT, кино\n"
     f"До {MAX_INTERESTS} тем, каждая короче {MAX_INTEREST_LENGTH} символов. Очистить — /interests -"
@@ -340,6 +351,28 @@ async def dispute(callback: CallbackQuery, deps: BotDeps) -> None:
         await deps.jobs.arbitrate(int(answer_id))
 
 
+async def feedback_button(callback: CallbackQuery, deps: BotDeps) -> None:
+    """A word on a quiz or a step: recorded once, answered with a toast, and its buttons go away."""
+    message = callback.message
+    chat_id = str(message.chat.id if message is not None else callback.from_user.id)
+    parsed = feedback.parse(callback.data or "")
+    learner = await deps.stores.learners.get(chat_id)
+    record = None
+    if parsed is not None and learner is not None:
+        record = await feedback.take(deps.stores, learner, *parsed, datetime.now(UTC))
+    await callback.answer(FEEDBACK_THANKS[parsed[0], parsed[2]] if parsed is not None and record is not None else None)
+    if message is not None and not isinstance(message, InaccessibleMessage):
+        await deps.sender.clear_markup(chat_id, message.message_id)
+    if parsed is None or record is None or (parsed[0], parsed[2]) != ("step", "unclear"):
+        return
+    # The step's other variant comes once; after it, the tutor is who can still help.
+    lines = [UNCLEAR_AGAIN] if record.variant == "main" else []
+    if deps.settings.tutor_model and deps.settings.tutor_daily_limit:
+        lines.append(UNCLEAR_ASK)
+    if lines:
+        await deps.sender.send_text(chat_id, " ".join(lines))
+
+
 async def other_button(callback: CallbackQuery) -> None:
     await callback.answer()
 
@@ -351,7 +384,8 @@ async def poll_answer(answer: PollAnswer, deps: BotDeps) -> None:
     result = await deps.stores.practice.record_poll_answer(answer.poll_id, chat_id, list(answer.option_ids))
     if result is not None and result.completed:
         summary = render_quiz_summary(result.results, translation_follows=result.translation_follows)
-        await deps.sender.send_text(chat_id, summary)
+        keyboard = feedback.quiz_keyboard(result.day) if result.day is not None else None
+        await deps.sender.send_text(chat_id, summary, reply_markup=keyboard)
         await deps.jobs.refresh_profile(result.learner_id)
     if result is None:  # not a quiz poll: maybe an exam question
         exam_id = await deps.stores.exams.record_answer(answer.poll_id, chat_id, list(answer.option_ids))
@@ -385,6 +419,7 @@ def build_router() -> Router:
     router.callback_query.register(pick_level, F.data.startswith(LEVEL_PREFIX))
     router.callback_query.register(pick_goal, F.data.startswith(GOAL_PREFIX))
     router.callback_query.register(dispute, F.data.startswith(DISPUTE_PREFIX))
+    router.callback_query.register(feedback_button, F.data.startswith(feedback.PREFIX))
     router.callback_query.register(other_button)
     router.poll_answer.register(poll_answer)
     router.errors.register(on_error)

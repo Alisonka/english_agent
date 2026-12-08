@@ -227,7 +227,7 @@ class ErrorRecord(BaseModel):
 
 
 EvidenceKind = Literal[
-    "quiz_answer", "translation_sentence", "exam_answer", "probe", "tutor_question", "missed_day", "dispute"
+    "quiz_answer", "translation_sentence", "exam_answer", "probe", "tutor_question", "missed_day", "dispute", "feedback"
 ]
 
 
@@ -420,6 +420,7 @@ class QuizResult(BaseModel):
     completed: bool
     results: list[tuple[QuizQuestion, bool]] = Field(default_factory=list)
     translation_follows: bool = True  # False for the quiz of a day without a step: no translation task comes
+    day: date | None = None  # the day whose quiz was finished; None until it is
 
 
 class TranslationAnswerRecord(BaseModel):
