@@ -36,6 +36,7 @@ log = logging.getLogger(__name__)
 
 _PROMPT = (Path(__file__).resolve().parent / "prompts" / "exam_report_system.md").read_text(encoding="utf-8")
 QUESTIONS_PER_TOPIC = 4
+MIN_UNSEEN = 2  # unseen bank questions a topic needs before an exam can give it a verdict
 MAX_QUESTIONS = 25
 LEVEL_PREFIX = "level:"  # the bot's level button (bot.handlers.LEVEL_PREFIX): the learner confirms the move
 VERDICT_RU = {"mastered": "освоено", "shaky": "шатко", "not_mastered": "не освоено"}
@@ -77,6 +78,12 @@ async def exam_pool(stores: Stores, learner: LearnerRecord, topic_ids: list[str]
         )
         for q in found.values()
     ]
+
+
+async def unseen_counts(stores: Stores, learner: LearnerRecord, topic_ids: list[str]) -> dict[str, int]:
+    """How many bank questions of each topic the learner has never answered: what an exam could ask."""
+    pool = await exam_pool(stores, learner, topic_ids)
+    return {topic: sum(1 for question in pool if question.topic_id == topic) for topic in topic_ids}
 
 
 async def start_exam(

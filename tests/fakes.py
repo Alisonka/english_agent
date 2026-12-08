@@ -12,7 +12,7 @@ from english_agent.models.exam import ExamAnswer, ExamKind, ExamRecord, ExamRepo
 from english_agent.models.exercise import BankExercise
 from english_agent.models.knowledge import LearnerAbility, QuestionStat
 from english_agent.models.lesson import Lesson
-from english_agent.models.plan import DayPlan, DayPlanRecord
+from english_agent.models.plan import PRACTICE_DAYS, DayPlan, DayPlanRecord
 from english_agent.models.practice import QuizQuestion, TranslationGrade
 from english_agent.models.profile import LearnerProfile
 from english_agent.models.run import RunReport
@@ -22,6 +22,7 @@ from english_agent.models.storage import (
     CardMemory,
     CardRecord,
     ClaimOutcome,
+    DeliveredDay,
     ErrorRecord,
     EvidenceRecord,
     GradingInput,
@@ -357,6 +358,16 @@ class FakeLessons:
             )
             for r in sent
         ]
+
+    async def delivered_days(self, learner_id: int, before: date, *, limit: int = 14) -> list[DeliveredDay]:
+        days = [
+            DeliveredDay(day=day, kind="step" if r.status == "sent" else r.topic_id)
+            for (lid, day), r in sorted(self.rows.items())
+            if lid == learner_id
+            and day < before
+            and (r.status == "sent" or (r.status == "skipped" and r.topic_id in PRACTICE_DAYS))
+        ]
+        return days[-limit:]
 
     async def taught_step(self, learner_id: int, item_key: str) -> LessonRecord | None:
         topic_id, _, slug = item_key.partition(":")
@@ -1071,8 +1082,12 @@ class FakeExams:
         )
 
     async def last_exam_on(self, learner_id: int) -> date | None:
-        days = [e.plan_date for e in self.exams.values() if e.learner_id == learner_id]
+        days = [e.plan_date for e in self.exams.values() if e.learner_id == learner_id and e.kind == "exam"]
         return max(days) if days else None
+
+    async def examined_topics(self, learner_id: int) -> set[str]:
+        exams = [e for e in self.exams.values() if e.learner_id == learner_id and e.kind == "exam"]
+        return {topic for exam in exams for topic in exam.topic_ids}
 
 
 class FakeKnowledge:

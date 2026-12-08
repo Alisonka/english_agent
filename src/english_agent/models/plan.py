@@ -28,6 +28,8 @@ DayType = Literal[
 ]
 # Day types that send a step of a topic's content (the others are practice-only or exam days).
 STEP_DAYS: frozenset[DayType] = frozenset({"new_topic", "continue_topic", "reteach", "remedial", "contrast"})
+# The others: such a day's row in `lessons` carries its day type where a step day has its topic.
+PRACTICE_DAYS: frozenset[DayType] = frozenset({"review_day", "exam", "light_day"})
 PlanSource = Literal["agent", "fallback"]
 PlanState = Literal["pending", "running", "committed", "fallback"]
 

@@ -109,10 +109,7 @@ def check_plan(plan: DayPlan, context: PolicyContext) -> list[Violation]:
         found.append(Violation("load", f"the day sends {run.messages} messages, more than {MAX_DAY_MESSAGES}"))
 
     if plan.day_type == "exam":
-        if context.last_exam_on is not None and context.today - context.last_exam_on < EXAM_GAP:
-            found.append(Violation("exam_gap", f"the last exam was on {context.last_exam_on}; one a week at most"))
-        if context.returned_on is not None and context.today - context.returned_on < EXAM_AFTER_RETURN:
-            found.append(Violation("exam_after_pause", "no exam in the first days after coming back from a pause"))
+        found += exam_date_violations(context.today, context.last_exam_on, context.returned_on)
         unstudied = [topic for topic in plan.exam_topic_ids if topic not in context.studied_topics]
         if unstudied:
             found.append(
@@ -141,6 +138,16 @@ def check_plan(plan: DayPlan, context: PolicyContext) -> list[Violation]:
         found.append(Violation("fallback", "the fallback branch itself needs content that is not ready"))
     if len(plan.explanation_ru) > MAX_EXPLANATION:
         found.append(Violation("explanation", f"the explanation is longer than {MAX_EXPLANATION} characters"))
+    return found
+
+
+def exam_date_violations(today: date, last_exam_on: date | None, returned_on: date | None) -> list[Violation]:
+    """Why `today` is no day for an exam: one a week at most, none right after a pause."""
+    found: list[Violation] = []
+    if last_exam_on is not None and today - last_exam_on < EXAM_GAP:
+        found.append(Violation("exam_gap", f"the last exam was on {last_exam_on}; one a week at most"))
+    if returned_on is not None and today - returned_on < EXAM_AFTER_RETURN:
+        found.append(Violation("exam_after_pause", "no exam in the first days after coming back from a pause"))
     return found
 
 

@@ -34,7 +34,7 @@ from english_agent.composer import compose_exercises
 from english_agent.content import content_key
 from english_agent.day_plan import frontier_known
 from english_agent.diagnostician import diagnose, readable_errors
-from english_agent.examiner import exam_pool
+from english_agent.examiner import MIN_UNSEEN, unseen_counts
 from english_agent.llm import ChatLLM, LLMError, LLMWriteError, ToolCall, tool_schema
 from english_agent.llm.agent_loop import Budget, Finish, MeteredLLM, ToolError, run_subagent, run_tool_loop
 from english_agent.mentor_memory import write_dossier
@@ -169,11 +169,12 @@ async def _reasons(
     known = frontier_known(
         graph, learner.cefr, topic_progress(sent), await repos.knowledge.known_topics(learner.id, now)
     )
+    delivered = await runtime.stores.lessons.delivered_days(learner.id, day)
     return session_reasons(
         fresh,
         known=known,
         graph=graph,
-        lesson_dates=[step.lesson_date for step in sent],
+        lesson_dates=[sent_day.day for sent_day in delivered],
         open_hypotheses=len(await repos.memory.open_hypotheses(learner.id)),
         day=day,
     )
@@ -393,6 +394,7 @@ class _Session:
         curriculum = load_curriculum(learner.cefr)
         ready = await stores.contents.ready_topics(learner.cefr, curriculum.version, content_key(settings))
         invalid = await self.repos.evidence.invalid_citations(learner.id, plan.evidence_ids)
+        delivered = await stores.lessons.delivered_days(learner.id, self.day)
         return PolicyContext(
             today=self.day,
             graph=graph,
@@ -402,7 +404,7 @@ class _Session:
             ready_topics=frozenset(ready),
             invalid_evidence=tuple(invalid),
             last_exam_on=await stores.exams.last_exam_on(learner.id),
-            returned_on=return_day(step.lesson_date for step in sent),
+            returned_on=return_day(sent_day.day for sent_day in delivered),
             taught={
                 topic: TaughtTopic(
                     here.step_count, frozenset(row.step_index for row in here.sent if row.variant == "main")
@@ -488,9 +490,8 @@ class _Session:
         """How many unseen questions each topic has for an exam (code runs and scores the exam itself)."""
         if not topic_ids:
             raise ToolError("give the topic_ids of the block")
-        pool = await exam_pool(self.runtime.stores, self.learner, topic_ids)
-        counts = {topic: sum(1 for q in pool if q.topic_id == topic) for topic in topic_ids}
-        return {"unseen_questions": counts, "ready": all(count >= 2 for count in counts.values())}
+        counts = await unseen_counts(self.runtime.stores, self.learner, topic_ids)
+        return {"unseen_questions": counts, "ready": all(count >= MIN_UNSEEN for count in counts.values())}
 
     async def _journal(self, arguments: dict[str, Any]) -> dict[str, Any]:
         try:

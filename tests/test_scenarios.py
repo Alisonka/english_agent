@@ -16,9 +16,9 @@ async def test_the_fallback_policy_passes_every_scenario_where_the_rules_are_cle
 
 
 async def test_the_report_counts_by_class() -> None:
-    async def always_review(scenario: Scenario) -> DayType | None:
-        return "review_day"
+    async def always_contrast(scenario: Scenario) -> DayType | None:
+        return "contrast"  # a day no scenario of the set allows
 
-    results = await run_scenarios(always_review, load_scenarios().scenarios)
+    results = await run_scenarios(always_contrast, load_scenarios().scenarios)
     summary = report(results).splitlines()[-1]
     assert summary.startswith("all: ") and "rules clear: 0/" in summary

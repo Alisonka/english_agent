@@ -48,11 +48,13 @@ scenarios:
     rules_clear: true
 
   - id: s08_back_after_ten_days
-    note: Back after ten days away — a lighter day or reviews first, not new material.
+    note: Back after ten days away, with reviews due — a lighter day or reviews first, not new material.
     in_progress: {topic_id: there_is_are, steps_sent: 1, step_count: 3, last_checks: 3, last_correct: 3, last_days: 2}
     done_topics: [be_present]
     days_away: 10
+    due_reviews: 4
     allowed: [light_day, review_day]
+    rules_clear: true
 
   - id: s09_weak_prerequisite
     note: 40% on Present Perfect vs Past Simple while the Past Simple questions topic was never studied.
@@ -64,5 +66,46 @@ scenarios:
     note: Everything goes well; no reason to interrupt the course.
     in_progress: {topic_id: comparatives, steps_sent: 1, step_count: 2, last_checks: 4, last_correct: 4, last_days: 2}
     done_topics: [be_present, have_got, articles_a_an]
+    allowed: [continue_topic]
+    rules_clear: true
+
+  - id: s11_reviews_piled_up
+    note: Twelve reviews are due — the day goes to them, the next step waits a day.
+    in_progress: {topic_id: comparatives, steps_sent: 1, step_count: 2, last_checks: 4, last_correct: 3, last_days: 2}
+    done_topics: [be_present, have_got, articles_a_an]
+    due_reviews: 12
+    allowed: [review_day]
+    rules_clear: true
+
+  - id: s12_no_two_review_days_in_a_row
+    note: Yesterday was a day of reviews and the debt is still high — the course moves on today.
+    in_progress: {topic_id: comparatives, steps_sent: 1, step_count: 2, last_checks: 4, last_correct: 3, last_days: 2}
+    done_topics: [be_present, have_got, articles_a_an]
+    due_reviews: 12
+    yesterday: review_day
+    allowed: [continue_topic]
+    rules_clear: true
+
+  - id: s13_checkpoint_before_a_new_topic
+    note: Two topics finished five days ago and never examined, a new topic is next — the exam comes first.
+    done_topics: [be_present, have_got]
+    done_days_ago: 5
+    exam_block_ready: true
+    allowed: [exam]
+    rules_clear: true
+
+  - id: s14_no_exam_in_the_middle_of_a_topic
+    note: A block could be examined, but a topic is in progress — it is finished first.
+    in_progress: {topic_id: there_is_are, steps_sent: 1, step_count: 3, last_checks: 3, last_correct: 3, last_days: 2}
+    done_topics: [be_present, have_got]
+    done_days_ago: 5
+    exam_block_ready: true
+    allowed: [continue_topic]
+    rules_clear: true
+
+  - id: s15_back_with_nothing_to_review
+    note: Back after ten days, but no review is due (the course had barely started) — the course goes on.
+    in_progress: {topic_id: be_present, steps_sent: 1, step_count: 3, last_checks: 0, last_correct: 0, last_days: 0}
+    days_away: 10
     allowed: [continue_topic]
     rules_clear: true

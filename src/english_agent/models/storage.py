@@ -405,6 +405,13 @@ class SilentDay(BaseModel):
     topic_id: str | None  # None for a day without a step
 
 
+class DeliveredDay(BaseModel):
+    """A day on which the learner was sent something (`LessonStore.delivered_days`)."""
+
+    day: date
+    kind: str  # "step", or the day type of a day without one (`models.plan.PRACTICE_DAYS`)
+
+
 class QuizResult(BaseModel):
     """What answering one poll changed; `results` is filled once every poll of the quiz is answered."""
 

@@ -5,13 +5,25 @@ from typing import Any
 
 import pytest
 
-from english_agent.day_plan import fallback_plan
+from english_agent.day_plan import EXAM_BLOCK, REVIEW_DAY_DUE, DaySignals, fallback_plan
 from english_agent.models.curriculum import load_curriculum
 from english_agent.models.plan import DayPlan, FallbackBranch, PracticeDirective, StepChoice
-from english_agent.policies import MAX_DAY_MINUTES, PolicyContext, TaughtTopic, check_plan, dry_run, return_day
+from english_agent.policies import (
+    EXAM_AFTER_RETURN,
+    EXAM_GAP,
+    MAX_DAY_MINUTES,
+    PAUSE_GAP,
+    PolicyContext,
+    TaughtTopic,
+    check_plan,
+    dry_run,
+    exam_date_violations,
+    return_day,
+)
 from english_agent.topic_graph import default_graph
 
 TODAY = date(2026, 11, 20)
+YESTERDAY = TODAY - timedelta(days=1)
 NOW = datetime(2026, 11, 19, 20, 0, tzinfo=UTC)
 
 
@@ -137,3 +149,44 @@ def test_the_fallback_policys_plans_pass_every_rule(known_count: int) -> None:
         known_topics=frozenset(known), studied_topics=frozenset(known), ready_topics=frozenset(), due_reviews=6
     )
     assert check_plan(made, ctx) == []
+
+
+@pytest.mark.parametrize(
+    ("signals", "day_type"),
+    [
+        (DaySignals(last_day=TODAY - PAUSE_GAP, last_day_type="step", due_reviews=7), "light_day"),
+        (DaySignals(last_day=YESTERDAY, last_day_type="step", due_reviews=REVIEW_DAY_DUE), "review_day"),
+        (DaySignals(last_day=YESTERDAY, exam_topic_ids=("be_present", "have_got")), "exam"),
+    ],
+)
+def test_the_rule_days_pass_every_rule(signals: DaySignals, day_type: str) -> None:
+    assert len(signals.exam_topic_ids) in (0, EXAM_BLOCK)
+    made = fallback_plan(
+        learner_id=1,
+        day=TODAY,
+        cefr="A2",
+        curriculum=load_curriculum("A2"),
+        graph=default_graph(),
+        progress={},
+        skipped={"be_present", "have_got"},  # a new topic is next
+        accuracy={},
+        known={"be_present", "have_got"},
+        now=NOW,
+        signals=signals,
+    )
+    assert made is not None and made.day_type == day_type
+    ctx = context(
+        known_topics=frozenset({"be_present", "have_got"}),
+        studied_topics=frozenset({"be_present", "have_got"}),
+        due_reviews=signals.due_reviews,
+        last_exam_on=TODAY - EXAM_GAP,
+        returned_on=TODAY - EXAM_AFTER_RETURN,
+    )
+    assert check_plan(made, ctx) == []
+
+
+def test_an_exam_waits_a_week_after_the_last_one_and_three_days_after_a_return() -> None:
+    assert exam_date_violations(TODAY, None, None) == []
+    assert exam_date_violations(TODAY, TODAY - EXAM_GAP, TODAY - EXAM_AFTER_RETURN) == []
+    assert rules(exam_date_violations(TODAY, TODAY - EXAM_GAP + timedelta(days=1), None)) == ["exam_gap"]
+    assert rules(exam_date_violations(TODAY, None, TODAY - timedelta(days=1))) == ["exam_after_pause"]
