@@ -23,6 +23,7 @@ from english_agent.jobs.broker import BATCH_QUEUE, DELIVERY_QUEUE, INTERACTIVE_Q
 from english_agent.jobs.dedup import (
     arbiter_key,
     content_key_for,
+    digest_key,
     enqueue,
     exam_key,
     grading_key,
@@ -40,6 +41,7 @@ from english_agent.models.cefr import Cefr
 from english_agent.models.curriculum import load_curriculum
 from english_agent.pipeline import ensure_content, next_course_step, run_lesson_for_learner, write_ordered_content
 from english_agent.practice import deliver_practice_to
+from english_agent.progress import send_digest
 from english_agent.tracing import mark_learner
 
 log = logging.getLogger(__name__)
@@ -88,6 +90,10 @@ async def schedule_tick(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> None:
     for learner_id, day in plan.mentor:
         sent += await enqueue(
             deps.dedup, mentor_key(learner_id, day), MENTOR_KEY_TTL, plan_day, learner_id, day.isoformat()
+        )
+    for learner_id, day in plan.digests:
+        sent += await enqueue(
+            deps.dedup, digest_key(learner_id, day), PRACTICE_KEY_TTL, weekly_digest, learner_id, day.isoformat()
         )
     for answer_id in plan.gradings:
         sent += await enqueue(deps.dedup, grading_key(answer_id), GRADING_KEY_TTL, grade_translation, answer_id)
@@ -163,6 +169,19 @@ async def deliver_practice(learner_id: int, day: str, deps: WorkerDeps = TaskiqD
         return await deliver_practice_to(
             runtime.sender, runtime.settings, runtime.stores, learner, lesson_day, datetime.now(UTC)
         )
+
+
+@broker.task(task_name="weekly_digest", queue_name=DELIVERY_QUEUE)
+async def weekly_digest(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> bool:
+    """One learner's Sunday digest: where they stand and how the week went. Sent once, counted by code."""
+    sunday = date.fromisoformat(day)
+    async with _job(deps, digest_key(learner_id, sunday), learner_id=learner_id, day=sunday):
+        runtime = deps.runtime
+        learner = await runtime.stores.learners.get_by_id(learner_id)
+        if learner is None or not learner.receives_lessons:
+            return False
+        with bind(chat_id=learner.telegram_chat_id):
+            return await send_digest(runtime.stores, runtime.sender, learner, sunday, datetime.now(UTC))
 
 
 @broker.task(task_name="grade_translation", queue_name=INTERACTIVE_QUEUE, retry_on_error=True)

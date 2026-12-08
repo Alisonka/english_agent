@@ -537,6 +537,45 @@ async def test_a_word_of_feedback_is_evidence_recorded_once(sessions: SessionFac
     assert await evidence.of_kind(learner.id + 1, "feedback", at) == []
 
 
+async def test_daily_answers_are_counted_on_the_learners_own_calendar(sessions: SessionFactory) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    evidence = EvidenceRepo(sessions)
+    late = datetime(2026, 11, 3, 22, 30, tzinfo=UTC)  # already the 4th in Moscow, still the 3rd in UTC
+
+    async def answered(number: int, payload: dict[str, Any], at: datetime, kind: Any = "quiz_answer") -> None:
+        await evidence.record(learner.id, kind, source_ref=f"a:{number}", topic_id=None, payload=payload, at=at)
+
+    await answered(1, {"is_correct": True}, late)
+    await answered(2, {"is_correct": False}, late)
+    await answered(3, {"verdict": "correct"}, late + timedelta(hours=12), "translation_sentence")
+    await answered(4, {"verdict": "missing"}, late, "translation_sentence")  # left out: not an answer
+    await answered(5, {"question": "?"}, late, "tutor_question")  # not graded
+    await answered(6, {"is_correct": True}, late - timedelta(days=30))  # before the window
+
+    moscow = await evidence.daily_answers(learner.id, "Europe/Moscow", late - timedelta(days=1))
+    utc = await evidence.daily_answers(learner.id, "UTC", late - timedelta(days=1))
+
+    assert [(day.day, day.answers, day.correct) for day in moscow] == [(date(2026, 11, 4), 3, 2)]
+    assert [(day.day, day.answers, day.correct) for day in utc] == [
+        (date(2026, 11, 3), 2, 1),
+        (date(2026, 11, 4), 1, 1),
+    ]
+
+
+async def test_the_weekly_digest_is_claimed_once_per_sunday(sessions: SessionFactory) -> None:
+    learners = LearnerRepo(sessions)
+    learner = await learners.get_or_create("42", "A2")
+    sunday = date(2026, 11, 8)
+
+    assert await learners.claim_digest(learner.id, sunday) is True
+    assert await learners.claim_digest(learner.id, sunday) is False
+    assert await learners.claim_digest(learner.id, sunday - timedelta(days=7)) is False  # an older week, late
+    assert await learners.claim_digest(learner.id, sunday + timedelta(days=7)) is True
+    assert await learners.claim_digest(learner.id + 1, sunday) is False  # no such learner
+    stored = await learners.get_by_id(learner.id)
+    assert stored is not None and stored.digest_sent_on == sunday + timedelta(days=7)
+
+
 async def test_invalid_citations_name_every_id_that_cannot_back_a_decision(sessions: SessionFactory) -> None:
     learner = await LearnerRepo(sessions).get_or_create("42", "A2")
     other = await LearnerRepo(sessions).get_or_create("43", "A2")

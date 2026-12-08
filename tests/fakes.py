@@ -22,6 +22,7 @@ from english_agent.models.storage import (
     CardMemory,
     CardRecord,
     ClaimOutcome,
+    DayAnswers,
     DeliveredDay,
     ErrorRecord,
     EvidenceRecord,
@@ -168,6 +169,13 @@ class FakeLearners:
 
     async def set_interests(self, telegram_chat_id: str, interests: list[str]) -> LearnerRecord | None:
         return self._change(telegram_chat_id, interests=interests)
+
+    async def claim_digest(self, learner_id: int, sunday: date) -> bool:
+        learner = await self.get_by_id(learner_id)
+        if learner is None or (learner.digest_sent_on is not None and learner.digest_sent_on >= sunday):
+            return False
+        self._change(learner.telegram_chat_id, digest_sent_on=sunday)
+        return True
 
     def started(self, telegram_chat_id: str, on: date, cefr: Cefr = "A2", **changes: Any) -> LearnerRecord:
         """Test helper: a learner whose course started on `on`."""
@@ -958,6 +966,18 @@ class FakeEvidence:
             )
         )
         return True
+
+    async def daily_answers(self, learner_id: int, timezone: str, since: datetime) -> list[DayAnswers]:
+        days: dict[date, list[bool]] = {}
+        for row in self.records:
+            graded = row.kind in ("quiz_answer", "translation_sentence", "exam_answer", "probe")
+            if row.learner_id != learner_id or not graded or row.cancelled_at is not None or row.occurred_at < since:
+                continue
+            if row.payload.get("verdict") == "missing":
+                continue
+            right = row.payload.get("is_correct") is True or row.payload.get("verdict") == "correct"
+            days.setdefault(local_today(timezone, row.occurred_at), []).append(right)
+        return [DayAnswers(day=day, answers=len(marks), correct=sum(marks)) for day, marks in sorted(days.items())]
 
     async def of_kind(self, learner_id: int, kind: str, since: datetime) -> list[EvidenceRecord]:
         mine = [r for r in self.records if r.learner_id == learner_id and r.kind == kind and r.occurred_at >= since]

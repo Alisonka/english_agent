@@ -76,6 +76,8 @@ class LearnerRow(Base):
     # /goal and /interests: what the course leans towards and the themes of personal exercises.
     goal: Mapped[str | None] = mapped_column(String(16))
     interests: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
+    # The Sunday whose weekly digest was claimed: the claim that sends it once (`LearnerRepo.claim_digest`).
+    digest_sent_on: Mapped[date | None] = mapped_column(Date)
 
 
 class LessonRow(Base):

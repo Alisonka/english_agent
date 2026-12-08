@@ -11,6 +11,7 @@ import html
 from english_agent.models.lesson import TELEGRAM_MAX_MESSAGE_LENGTH, Example
 from english_agent.models.practice import QuizQuestion, TranslationGrade, TranslationTask
 from english_agent.models.profile import TopicWeakPoint
+from english_agent.models.progress import Progress
 from english_agent.models.topic import LessonStep, StepExample, TopicSummary
 
 PARAGRAPH = "\n\n"
@@ -122,6 +123,50 @@ def render_quiz_summary(results: list[tuple[QuizQuestion, bool]], *, translation
     if translation_follows:
         lines.append("Вечером будет перевод на эту тему.")
     return PARAGRAPH.join(lines)
+
+
+NO_PROGRESS_YET = "Пока нечего показать: прогресс появится после первого урока и квиза."
+_BAR_CELLS = 10
+
+
+def _percent(share: float) -> str:
+    return f"{round(share * 100)}%"
+
+
+def render_progress(progress: Progress, *, weekly: bool = False) -> str:
+    """Where the learner stands: the answer to /progress, or (`weekly`) the Sunday digest."""
+    if progress.empty:
+        return NO_PROGRESS_YET
+    title = "📅 <b>Итоги недели</b>" if weekly else "📊 <b>Твой прогресс</b>"
+    done, total = progress.topics_done, progress.topics_total
+    filled = min(_BAR_CELLS, max(1 if done else 0, round(_BAR_CELLS * done / total))) if total else 0
+    bar = "▰" * filled + "▱" * (_BAR_CELLS - filled)
+    lines = [f"Курс: {bar} {done} из {total} {plural_ru(total, 'темы', 'тем', 'тем')}"]
+    if progress.current:
+        lines.append(f"Сейчас: {_e(progress.current)}")
+    if progress.topics_known:
+        known = progress.topics_known
+        lines.append(f"Уверенно знаешь: {known} {plural_ru(known, 'тему', 'темы', 'тем')}")
+    if progress.streak:
+        days = plural_ru(progress.streak, "день", "дня", "дней")
+        lines.append(f"🔥 Серия: {progress.streak} {days} подряд")
+    week, before = progress.week, progress.week_before
+    if week.accuracy is None:
+        lines.append("За 7 дней ответов не было.")
+    else:
+        answers = plural_ru(week.answers, "ответ", "ответа", "ответов")
+        earlier = f" (неделей раньше — {_percent(before.accuracy)})" if before.accuracy is not None else ""
+        lines.append(f"За 7 дней: {week.answers} {answers}, верных {_percent(week.accuracy)}{earlier}")
+    if progress.cards:
+        items = plural_ru(progress.cards, "элемент", "элемента", "элементов")
+        due = f", из них пора повторить: {progress.due}" if progress.due else ""
+        lines.append(f"На повторении: {progress.cards} {items}{due}")
+    parts = [f"{title} · уровень {progress.cefr}", "\n".join(lines)]
+    if progress.focus:
+        parts.append("Над чем работаем:\n" + "\n".join(f"• {_e(point)}" for point in progress.focus))
+    if weekly:
+        parts.append("Прогресс в любой момент: /progress")
+    return PARAGRAPH.join(parts)
 
 
 def render_translation_task(title_en: str, tasks: list[TranslationTask]) -> str:
