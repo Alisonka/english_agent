@@ -579,7 +579,8 @@ async def _day_signals(
     last = earlier[-1] if earlier else None
     due = await stores.cards.due(learner.id, now, limit=REVIEW_DAY_DUE)
     block: tuple[str, ...] = ()
-    # The cheap check first: most boundaries have no block of finished topics old enough to examine.
+    # What costs nothing first (are there topics to examine at all), then the exam's date rules, and
+    # only for a day that passes both the topics an exam already covered and what is left to ask.
     if boundary and len(exam_candidates(curriculum, progress, examined=(), day=today)) >= EXAM_BLOCK:
         returned_on = return_day(sent_day.day for sent_day in earlier)
         if not exam_date_violations(today, await stores.exams.last_exam_on(learner.id), returned_on):

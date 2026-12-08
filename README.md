@@ -32,15 +32,16 @@ The route through that content is each learner's own:
 flowchart LR
     evidence[("evidence: every answer, grade, question")] --> evening{"evening: does the day need judgement?"}
     evening -->|"a repeated failure, a suspected gap, a return"| mentor["Mentor (agent) + policy layer"]
-    evening -->|"an ordinary day"| policy["deterministic policy"]
+    evening -->|"an ordinary day, a rule day"| policy["deterministic policy"]
     mentor --> dayplan["day plan (what, and why)"]
     policy --> dayplan
-    dayplan --> morning["morning: the step, or a review day, or an exam"]
+    dayplan --> morning["morning: the step, or reviews, a light day, an exam"]
     morning --> quiz["quiz polls, +1 h"]
     quiz --> translation["translation task, evening"]
     translation --> grade["grade, with a dispute button"]
     quiz --> evidence
     grade --> evidence
+    words["buttons: how hard the quiz was, was the step clear"] --> evidence
 ```
 
 - **Research** ([src/english_agent/research/](src/english_agent/research/)): an
@@ -71,11 +72,18 @@ flowchart LR
     [progression.py](src/english_agent/progression.py)) plans every ordinary day: the next step,
     a re-teach of a step whose accuracy stays below 60 % over two days, the next topic from the
     frontier of the prerequisite graph ([topic_graph.py](src/english_agent/topic_graph.py),
-    `curriculum/prerequisites.yaml`).
+    `curriculum/prerequisites.yaml`). A step the learner marked as not clear is re-taught too,
+    without waiting for wrong answers. The policy also plans the days that take counting, not
+    judgement: a light day (a three-question review) for a learner back after three or more days
+    with nothing sent, a day of reviews alone once ten are due (never two in a row, so the course
+    still moves), and a checkpoint exam on the two longest-finished topics before a new topic
+    starts (each topic once, three days after its last step at the earliest, one exam a week).
+    A course without the Mentor still reviews, examines and eases a learner back in.
   - The **Mentor** ([mentor.py](src/english_agent/mentor.py), `MENTOR_MODE`, `MENTOR_MODEL`) is an
     agent that plans the days that need judgement ([mentor_triggers.py](src/english_agent/mentor_triggers.py):
     a repeated failure, a suspected gap in a prerequisite, a return after a pause, a hypothesis
-    waiting for evidence). It reads the learner's state through tools, may ask the
+    waiting for evidence, a quiz the learner called too hard). It reads the learner's state
+    through tools, may ask the
     **Diagnostician** ([diagnostician.py](src/english_agent/diagnostician.py)) why a mistake keeps
     happening, order a remedial lesson or exercises written to the gap
     ([composer.py](src/english_agent/composer.py), checked by the Critic), keeps a journal with
@@ -91,9 +99,9 @@ flowchart LR
   what today is and why; `/why` repeats them.
 - **Telegram** ([src/english_agent/telegram/](src/english_agent/telegram/)): renders a
   step as one short HTML message (a hook, one key idea, three examples with the Russian
-  behind a spoiler, a self-check, a progress bar and a "tomorrow" teaser) and the cheat
-  sheet with the learner's weak points, and sends them through the Bot API under a rate budget
-  shared by every process.
+  behind a spoiler, a self-check, a progress bar and a "tomorrow" teaser, with two buttons under
+  it: clear, not clear) and the cheat sheet with the learner's weak points, and sends them through
+  the Bot API under a rate budget shared by every process.
 - **Practice** ([src/english_agent/practice.py](src/english_agent/practice.py),
   [src/english_agent/practice_select.py](src/english_agent/practice_select.py),
   [src/english_agent/grader.py](src/english_agent/grader.py)): what a day's practice reviews
@@ -106,7 +114,8 @@ flowchart LR
   rest a quiz takes the ones whose difficulty suits the learner: the question they are predicted
   to get right about 80 % of the time comes first (their ability against the question's calibrated
   difficulty, see the learner model), so a strong learner meets a bank's harder questions and a
-  struggling one its easier ones. The day plan can lean it: focus items, probe questions, a quiz size.
+  struggling one its easier ones. For two weeks after the learner calls a quiz hard the aim is
+  90 %, after easy 70 %. The day plan can lean it: focus items, probe questions, a quiz size.
   Poll answers and the translation are stored, wrong answers go to the `errors` table, and
   the translation is graded by `GRADER_MODEL` (corrections and an explanation in Russian,
   with a button to dispute the grade).
@@ -114,8 +123,9 @@ flowchart LR
   is checked again by a stronger model that sees neither the first verdict nor the notes on the
   learner. A sentence it accepts is overturned and the data is compensated: the error and the
   evidence are cancelled, the ability move is taken back, the memory card is rebuilt.
-- **The learner model**: every answer, grade, exam result and question is one row of `evidence`.
-  From it code keeps FSRS memory cards per item ([srs.py](src/english_agent/srs.py)), an ability
+- **The learner model**: every answer, grade, exam result, question and word of feedback is one
+  row of `evidence`. From it code keeps FSRS memory cards per item
+  ([srs.py](src/english_agent/srs.py)), an ability
   estimate and each question's difficulty ([knowledge.py](src/english_agent/knowledge.py), an Elo
   step per answer), a status per topic, and a versioned profile with what keeps going wrong
   ([profile.py](src/english_agent/profile.py), [reflector.py](src/english_agent/reflector.py)).
@@ -127,11 +137,21 @@ flowchart LR
 - **The Interlocutor** ([interlocutor.py](src/english_agent/interlocutor.py), `TUTOR_MODEL`):
   `/ask` answers a question about the material from the checked steps the learner was sent and
   their recent errors, with read-only tools and a daily limit.
+- **Feedback** ([feedback.py](src/english_agent/feedback.py)): under a finished quiz the learner
+  says whether it was easy, about right or hard; under a step, whether it was clear. The first
+  press on a message is one row of evidence, and each word leads somewhere without a model: the
+  aim of the next quizzes moves, an unclear step is explained again in its other variant, "hard"
+  is a reason for a Mentor session. The operator sees the words added up (see Operations).
+- **Progress** ([progress.py](src/english_agent/progress.py)): `/progress` shows where the learner
+  stands (topics done of the level's, the topic in progress, days in a row with an answer, the
+  week's accuracy beside the week before, the review queue, what keeps going wrong), counted from
+  the tables. The same summary goes out by itself on Sunday evening to everyone who answered that week.
 - **Evaluation** ([scenarios.py](src/english_agent/scenarios.py),
   [simulator.py](src/english_agent/simulator.py), [mentor_eval.py](src/english_agent/mentor_eval.py),
   [evals/datasets/](evals/datasets/)): decision scenarios the policy and the Mentor are scored on,
   synthetic learners with a planted gap to compare deciders over weeks, and golden sets of known
-  false claims the Critic must catch.
+  false claims the Critic must catch. `uv run python -m english_agent.scenarios` runs the rules
+  on the scenario set and fails when one they must pass does not.
 
 ## Reproducibility (provenance)
 
@@ -306,6 +326,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `LLM_TIMEOUT_SECONDS` | no | `120` | Timeout of one Claude API request |
 | `LLM_MAX_RETRIES` | no | `4` | Retries of a Claude API request on 429, 5xx and overloaded, with backoff |
 | `LLM_MAX_CONCURRENCY` | no | `3` (compose: `8` in `worker-interactive`, `INTERACTIVE_LLM_CONCURRENCY`) | Claude API requests one process keeps in flight |
+| `LLM_DAILY_BUDGET_USD` | no | `0` (no ceiling) | What Claude may cost in a UTC day, all processes together, by estimated prices. Past 80 % of it background work stops (content is not written, the rules plan the days); gradings, rulings and tutor answers stop at 100 % |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | no | `5` / `5` | PostgreSQL connections per process, kept open / extra under load |
 | `REDIS_URL` | for the bot and the workers | – | Redis for the job queue, de-duplication and rate limits, e.g. `redis://localhost:6379/0` |
 | `TELEGRAM_GLOBAL_RATE_PER_SECOND` | no | `25` | Outgoing Telegram messages per second, all chats together |
@@ -368,9 +389,11 @@ learner keeps their own schedule; `LESSON_SEND_TIME`, `TRANSLATION_SEND_TIME`,
 | `/timezone Europe/Moscow` | The learner's IANA time zone |
 | `/ask <question>` | Ask about the material already studied (`TUTOR_DAILY_LIMIT` a day) |
 | `/why` | Why today's lesson is what it is: the reason recorded with the day's plan |
+| `/progress` | Where the learner stands: the course, the week, the review queue |
 | `/goal`, `/interests football, IT` | Why the learner studies, and themes for the exercises written for them |
 | `/pause`, `/resume` | Stop and resume lessons and practice |
 | `/status` | The current settings |
+| `/forget` | Delete everything recorded about the learner, after a confirmation |
 
 A lesson is due from the learner's send time for `LESSON_CATCH_UP_HOURS`
 (a restart or a deploy inside that window still sends it); a failed day is not
@@ -380,7 +403,16 @@ answering is not messaged forever: every day whose quiz and translation task
 got no answer at all is recorded as `missed_day` evidence, and after
 `INACTIVITY_PAUSE_DAYS` such days in a row the course pauses itself with one
 message on how to continue (/resume picks up at the same step and says when the
-next lesson comes). To give an existing learner a
+next lesson comes). On Sunday at 20:00 of their own time every learner who
+answered that week gets a digest of it: what `/progress` shows.
+
+`/forget` deletes the learner's row and, by the tables' cascades, everything recorded
+about them: lessons sent, answers, grades, errors, cards, evidence, plans, profiles,
+the Mentor's memory, exams. What is shared and names nobody stays (topic content,
+items, question difficulty). Database dumps made before keep the learner until they
+rotate out (see Backups).
+
+To give an existing learner a
 schedule other than the defaults, e.g. the values of an older `.env`:
 
 ```bash
@@ -403,7 +435,8 @@ Everything runs on the server (`ssh vpn`) as one docker compose stack, see
   Mentor's sessions, profile refreshes), up to 16 jobs at once; scale it with
   `docker compose up -d --scale worker=2`;
 - `worker-delivery` — the same worker on the `delivery` stream (`JOB_QUEUE=delivery`): the day's
-  lessons and practice. Thousands of them share a minute and each mostly waits for Telegram's rate
+  lessons and practice, the Sunday digests. Thousands of them share a minute and each mostly
+  waits for Telegram's rate
   limits, so it runs up to 32 at once and never queues behind a content run;
 - `worker-interactive` — the same worker on the `interactive` stream: gradings, disputes, tutor
   answers, exams and the scheduler's tick. A learner (or the clock) is waiting, so these never queue
@@ -443,12 +476,14 @@ at least once, and every job may run twice):
 | The shared lesson content | the `lesson_contents` row (`generating`) | taken over after `CONTENT_GENERATION_STALE_MINUTES` |
 | A quiz or a translation task | the `practice_deliveries` row (lesson, kind) | stays claimed, not resent (a duplicate quiz is worse than a missing one) |
 | A translation grade | the answer row while `pending`, `grading_attempts` | regraded after 15 minutes, up to 3 attempts; then the learner is asked to send it again |
+| The Sunday digest | `learners.digest_sent_on`, set before it is sent | not resent: a missing digest is better than two |
 
 A failed lesson send (a Telegram outage) is retried after 2, 4, 8 … minutes up to
 `JOB_MAX_ATTEMPTS`; a lesson that could not be written becomes a review quiz for the day
 and its topic comes the next day. Each process keeps its own limits: `LLM_MAX_CONCURRENCY`
 Claude requests in flight with SDK retries and a timeout, `DB_POOL_SIZE` +
-`DB_MAX_OVERFLOW` connections; the Telegram budget (`TELEGRAM_GLOBAL_RATE_PER_SECOND`,
+`DB_MAX_OVERFLOW` connections; the day's model budget (`LLM_DAILY_BUDGET_USD`) is one
+counter in Redis that every process adds to; the Telegram budget (`TELEGRAM_GLOBAL_RATE_PER_SECOND`,
 `TELEGRAM_CHAT_RATE_PER_SECOND`) is shared through Redis, and a 429 is waited out and
 retried. On SIGTERM the bot finishes the updates in progress and the worker waits up
 to four minutes for running jobs; a job cut short is taken over as above.
@@ -492,6 +527,9 @@ compose network (`bot:9100`, `worker:9100`, `worker-delivery:9100`, `worker-inte
 | `english_agent_lessons_sent_total`, `english_agent_lessons_failed_total` | sent per day vs. learners due |
 | `english_agent_learners_paused_total{reason="inactive"}` | learners the course paused after `INACTIVITY_PAUSE_DAYS` silent days: the daily churn |
 | `english_agent_llm_errors_total`, `english_agent_llm_cost_usd_total` | Claude outages and spend |
+| `english_agent_llm_budget_refusals_total{scope}` | calls not made because the day's budget was reached: `background` first, `interactive` at the full budget |
+| `english_agent_feedback_total{about, value}` | what learners say: a rising share of `quiz`/`hard`, steps called `unclear` |
+| `english_agent_digests_sent_total`, `english_agent_learners_erased_total` | Sunday digests delivered; learners who deleted their data |
 | `english_agent_content_runs_total{outcome}`, `english_agent_reviews_total{verdict="revise"}`, `english_agent_review_issues_total{kind}` | failing content runs, how often and why the Critic sends steps back |
 | `english_agent_reflections_total{outcome="failed"}` | the Reflector failing (the previous reflection is kept) |
 | `english_agent_telegram_requests_total{outcome!="ok"}`, `english_agent_telegram_retry_after_seconds_total` | blocked chats, flood control |
@@ -514,6 +552,7 @@ chat (with the bot's token; without `ADMIN_CHAT_ID` the alerts are only shown in
 | `DeliveryBacklog` | lessons and practice wait more than 30 minutes for a worker (p95) |
 | `JobsFailing`, `LessonsNotWritten` | a job failed more than 5 times in 15 minutes; a learner got reviews instead of a topic that could not be written |
 | `ClaudeErrors`, `ClaudeSpendHigh` | more than 20 failed calls in 15 minutes; more than $150 in 24 hours (set it to your scale) |
+| `ClaudeBudgetReached` | a model call was refused in the last 15 minutes: the day's `LLM_DAILY_BUDGET_USD` is reached for background work, or for everything |
 | `TelegramFloodControl` | more than 2 minutes waited on Telegram's 429 in 10 minutes |
 | `MentorMostlyFallingBack` | more than 30 % of the Mentor's sessions ended without a plan |
 
@@ -537,6 +576,8 @@ or "which topics would not write?" from the database instead of you writing SQL:
 | `learner` | one learner by row id or chat id: level, state, schedule, ability, the step sent last, topics by status, due reviews, what keeps going wrong, the latest days |
 | `learner_day` | one day of one learner: the plan with its reason and cited evidence, the Mentor's session trajectory, what went out and what came back |
 | `content_runs` | shared topic content that failed, is being written or is ready, each with its run report (calls, cost, rewrites, blocking issues) |
+| `feedback` | what learners said with the buttons in the last N days: how hard the quizzes felt, the steps most often called unclear (candidates for a rewrite), the topics the most learners asked the tutor about |
+| `product` | whether the course works, over the last N days: steps sent; quizzes and translation tasks sent, answered, finished; the days planned by type; due reviews answered right (against `FSRS_DESIRED_RETENTION`); sentences graded, disputed, overturned; learners still answering 7 and 30 days in |
 
 The tools only read, none takes SQL, and the connection is opened read-only, so PostgreSQL
 itself refuses a write. Their answers name a learner by row id (a chat id finds a learner but
@@ -544,7 +585,8 @@ is never sent back); they do contain what learners wrote, such as their interest
 quoted in a Mentor's trajectory, so point the server only at an assistant you would show the
 database to. The server speaks stdio and reads `DATABASE_URL` from
 `.env`, so it runs on your machine against the tunnel (`ssh -N -L 5432:localhost:5432 vpn`);
-Claude Code starts it from [.mcp.json](.mcp.json). `mcp` is a development dependency: the server
+Claude Code starts it from [.mcp.json](.mcp.json). It starts without the database too: a tool
+called with no `DATABASE_URL` or with the tunnel closed answers with what is missing. `mcp` is a development dependency: the server
 image does not ship it. The agents themselves use no MCP: their tools are functions in the same
 process, over the same database, checked by the same code.
 
@@ -600,7 +642,8 @@ Content, shared by all learners:
   changing any of them makes new content. A claim row makes sure one worker writes it while the
   others wait; a dead worker's claim is taken over after `CONTENT_GENERATION_STALE_MINUTES`,
   a failed attempt is retried after the same cool-down, and a topic whose
-  `JOB_MAX_ATTEMPTS` attempts all failed is skipped.
+  `JOB_MAX_ATTEMPTS` attempts all failed is skipped. A run the model's absence ended before
+  its first call (an outage, the day's budget) is not an attempt.
 - `content_orders` — a remedial or contrast lesson the Mentor ordered, written in the background
   and shared per brief; `exercise_bank` — exercises composed to order: those without a personal
   theme join the item's shared bank.
@@ -610,7 +653,7 @@ Content, shared by all learners:
 
 One learner's course:
 
-- `learners` — the level, the schedule, the goal and interests.
+- `learners` — the level, the schedule, the goal and interests, the Sunday whose digest went out.
 - `day_plans` — the plan for each day and how it was made: committed once, then only executed.
   A Mentor session's trajectory (its tool calls, their results, the rules that refused a draft)
   is stored with it.
@@ -625,7 +668,7 @@ What is known about the learner:
 
 - `evidence` — one row per event that tells something about the learner (a quiz answer, a graded
   sentence, an exam answer, the answer to a probe question, a question to the tutor, a day left
-  unanswered, a dispute).
+  unanswered, a dispute, a word of feedback).
   Every decision of an agent cites these ids, and code refuses a citation that does not exist.
 - `cards`, `review_logs` — FSRS-6 state per learner and item
   ([srs.py](src/english_agent/srs.py), the `fsrs` package with learning steps off).
@@ -665,7 +708,9 @@ that failed or came out empty never replaces a good one) and keeps the 14 newest
 each dump is also copied off the server: its own disk is no backup of it. Every backup that
 went through records its time, and the bot alerts `ADMIN_CHAT_ID` (at its start and every six
 hours) when the newest one is older than `BACKUP_STALE_HOURS` or none was ever made, so a backup
-that silently stopped is not found on the day it is needed. The systemd user units in
+that silently stopped is not found on the day it is needed. A learner who used `/forget` is
+still in the dumps made before: the local ones rotate out by themselves, the copies on the
+remote are yours to expire (a lifecycle rule on the bucket). The systemd user units in
 [deploy/systemd/](deploy/systemd/) run it daily at 03:00:
 
 ```bash
@@ -698,6 +743,10 @@ uv run ruff format --check .
 uv run mypy
 ```
 
+CI runs the same four, and in a second job checks what only the server would otherwise
+find broken: the alert rules and their unit tests (`promtool`), the compose file against
+`.env.example`, and that the image builds and its processes import.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full development workflow
 (branching, commit conventions, linting) and [CHANGELOG.md](CHANGELOG.md) for the
 release history.
@@ -708,7 +757,7 @@ release history.
 src/english_agent/
   bot/              # the bot process: aiogram dispatcher, update handlers, polling or webhook
   jobs/             # TaskIQ broker (three streams), the scheduler tick, job bodies, de-duplication keys
-  llm/              # the Claude client, the tool loop with its budget, token-cost estimate
+  llm/              # the Claude client, the tool loop with its budget, token-cost estimate, the day's spend ceiling
   models/           # pydantic models: every data shape that is stored or crosses a model call
   prompts/          # system prompts (their fingerprints are part of each output's provenance)
   research/         # research agent, its tools, sitemaps, the allowed sites
@@ -724,7 +773,7 @@ src/english_agent/
   content.py        # shared content: recipe key, claim owner
 
   # one learner's day
-  day_plan.py       # the deterministic plan of a day; progression.py: which step comes next
+  day_plan.py       # the deterministic plan of a day, rule days included; progression.py: which step comes next
   mentor.py         # the agent that plans the days needing judgement; mentor_triggers.py: which days
   mentor_memory.py  # journal expectations and hypotheses, scored and aged by code
   policies.py       # rules every day plan must pass, and the plan dry-run
@@ -737,6 +786,8 @@ src/english_agent/
   arbiter.py        # the independent second opinion on a disputed grade
   examiner.py       # exams; placement.py: the placement test; adaptive.py: their question choice
   interlocutor.py   # /ask: answers from the checked content
+  feedback.py       # the learner's word on a quiz or a step, and what code does with it
+  progress.py       # /progress and the Sunday digest: where a learner stands, counted from the tables
 
   # the learner model
   items.py          # a taught step -> its item in the `items` table
