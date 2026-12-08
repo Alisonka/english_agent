@@ -58,3 +58,28 @@ jobs:
         run: uv run pytest
         env:
           DATABASE_URL: postgresql+psycopg://english_agent:english_agent@localhost:5432/english_agent_test
+
+  deploy-files:
+    name: alert rules, compose file & image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Alert rules and their unit tests (promtool)
+        run: |
+          promtool() {
+            docker run --rm -v "$PWD/deploy/prometheus:/rules:ro" --entrypoint promtool prom/prometheus:v3.5.0 "$@"
+          }
+          promtool check rules /rules/alerts.yml
+          promtool test rules /rules/alerts_test.yml
+
+      - name: The compose file is valid with the example env
+        run: |
+          cp .env.example .env
+          POSTGRES_PASSWORD=ci docker compose --profile observability config --quiet
+
+      - name: The server image builds and its processes import
+        run: |
+          docker build -t english-agent:ci .
+          docker run --rm english-agent:ci python -c "import english_agent.bot.app, english_agent.jobs.tasks"
