@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
 
 from english_agent.models.lesson import EXAMPLE_MAX, EXAMPLE_MIN
-from english_agent.paths import goldens_v1_jsonl_path, goldens_v1_yaml_path
+from english_agent.paths import goldens_v1_yaml_path
 
 
 class TypicalL1RuError(BaseModel):
@@ -50,27 +49,12 @@ class GoldenCase(BaseModel):
     example_constraints: ExampleConstraints
 
 
-def load_goldens_yaml(path: Path | None = None) -> list[GoldenCase]:
-    return load_goldens(path or goldens_v1_yaml_path())
-
-
-def dump_goldens_jsonl(goldens: list[GoldenCase], path: Path | None = None) -> Path:
-    target = path or goldens_v1_jsonl_path()
-    lines = [case.model_dump_json(ensure_ascii=False) for case in goldens]
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return target
-
-
 def load_goldens(path: Path | None = None) -> list[GoldenCase]:
-    target = path or goldens_v1_jsonl_path()
-    text = target.read_text(encoding="utf-8")
-    if target.suffix in {".yaml", ".yml"}:
-        payload = yaml.safe_load(text)
-        if not isinstance(payload, list):
-            raise ValueError(f"{target} must be a YAML list")
-        records = payload
-    else:
-        records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    """The golden set (`evals/datasets/goldens-v1.yaml`): one case per topic, ids and topics unique."""
+    target = path or goldens_v1_yaml_path()
+    records = yaml.safe_load(target.read_text(encoding="utf-8"))
+    if not isinstance(records, list):
+        raise ValueError(f"{target} must be a YAML list")
     goldens = [GoldenCase.model_validate(record) for record in records]
     ids = [case.id for case in goldens]
     topic_ids = [case.topic_id for case in goldens]

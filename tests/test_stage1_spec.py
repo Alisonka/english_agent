@@ -15,8 +15,6 @@ from english_agent.models import (
     load_curriculum,
     load_goldens,
 )
-from english_agent.models.golden import dump_goldens_jsonl, load_goldens_yaml
-from english_agent.paths import goldens_v1_jsonl_path, goldens_v1_yaml_path
 
 
 def _valid_lesson(**overrides: object) -> dict[str, object]:
@@ -88,7 +86,7 @@ def test_curriculum_loads_and_is_a2_sequence() -> None:
 
 def test_goldens_v1_has_25_unique_curriculum_topics() -> None:
     curriculum = load_curriculum()
-    goldens = load_goldens_yaml()
+    goldens = load_goldens()
     assert len(goldens) == 25
     curriculum_ids = set(curriculum.topic_ids())
     golden_ids = [case.topic_id for case in goldens]
@@ -96,13 +94,6 @@ def test_goldens_v1_has_25_unique_curriculum_topics() -> None:
     missing = set(golden_ids) - curriculum_ids
     assert not missing, f"golden topic_ids not in curriculum: {sorted(missing)}"
     assert [case.id for case in goldens] == [f"g{i:02d}" for i in range(1, 26)]
-
-
-def test_jsonl_matches_yaml_source() -> None:
-    yaml_goldens = load_goldens_yaml()
-    jsonl_goldens = load_goldens(goldens_v1_jsonl_path())
-    assert [case.model_dump() for case in jsonl_goldens] == [case.model_dump() for case in yaml_goldens]
-    assert goldens_v1_yaml_path().exists()
 
 
 def test_lesson_schema_accepts_valid_payload() -> None:
@@ -140,7 +131,7 @@ def test_lesson_rejects_more_than_max_examples() -> None:
 
 
 def test_golden_case_requires_forbidden_claims() -> None:
-    payload = load_goldens_yaml()[0].model_dump()
+    payload = load_goldens()[0].model_dump()
     payload["forbidden_claims"] = ["only one"]
     with pytest.raises(ValidationError):
         GoldenCase.model_validate(payload)
@@ -152,12 +143,6 @@ def test_curriculum_rejects_duplicate_ids() -> None:
     payload["topics"][1]["id"] = payload["topics"][0]["id"]
     with pytest.raises(ValidationError):
         Curriculum.model_validate(payload)
-
-
-def test_dump_jsonl_roundtrip(tmp_path) -> None:
-    goldens = load_goldens_yaml()
-    path = dump_goldens_jsonl(goldens, tmp_path / "goldens.jsonl")
-    assert load_goldens(path) == goldens
 
 
 def test_source_and_example_models() -> None:
