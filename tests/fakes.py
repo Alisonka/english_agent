@@ -170,6 +170,9 @@ class FakeLearners:
     async def set_interests(self, telegram_chat_id: str, interests: list[str]) -> LearnerRecord | None:
         return self._change(telegram_chat_id, interests=interests)
 
+    async def erase(self, telegram_chat_id: str) -> bool:
+        return self.by_chat.pop(telegram_chat_id, None) is not None
+
     async def claim_digest(self, learner_id: int, sunday: date) -> bool:
         learner = await self.get_by_id(learner_id)
         if learner is None or (learner.digest_sent_on is not None and learner.digest_sent_on >= sunday):

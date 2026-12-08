@@ -15,10 +15,14 @@ from english_agent.bot.deps import BotDeps
 from english_agent.bot.handlers import (
     DISPUTED,
     FEEDBACK_THANKS,
+    FORGET_CANCELLED,
+    FORGET_PROMPT,
+    FORGOTTEN,
     NEXT_LESSON_SOON,
     NEXT_LESSON_TODAY,
     NEXT_LESSON_TOMORROW,
     NO_PLAN_YET,
+    NOTHING_TO_FORGET,
     RESUMED,
     UNCLEAR_AGAIN,
     UNCLEAR_ASK,
@@ -294,6 +298,29 @@ async def test_resume_says_when_the_next_lesson_comes(monkeypatch: pytest.Monkey
     )
     await bot.text("/resume")
     assert bot.telegram.texts[-1] == RESUMED + NEXT_LESSON_TOMORROW.format(at=time(12, 0))
+
+
+async def test_forget_asks_first_and_deletes_only_on_yes() -> None:
+    bot = Harness()
+    await bot.text("/forget")
+    assert bot.telegram.texts == [NOTHING_TO_FORGET]  # the command itself creates nobody
+    await bot.text("/start")
+
+    await bot.text("/forget")
+    question = bot.telegram.of(SendMessage)[-1]
+    assert question.text == FORGET_PROMPT
+    assert [row[0].callback_data for row in question.reply_markup.inline_keyboard] == ["forget:yes", "forget:no"]
+
+    await bot.tap("forget:no")
+    assert bot.telegram.texts[-1] == FORGET_CANCELLED and "42" in bot.learners.by_chat
+
+    await bot.tap("forget:yes")
+    answer = bot.telegram.calls[-1]
+    assert isinstance(answer, EditMessageText) and answer.text == FORGOTTEN and answer.reply_markup is None
+    assert bot.learners.by_chat == {}
+
+    await bot.tap("forget:yes")  # the button of an old copy of the question
+    assert bot.telegram.texts[-1] == NOTHING_TO_FORGET
 
 
 async def test_status_shows_the_settings() -> None:
