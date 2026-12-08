@@ -29,6 +29,7 @@ from english_agent import feedback
 from english_agent.bot.deps import BotDeps
 from english_agent.content import content_key
 from english_agent.grading import DISPUTE_PREFIX, GRADING
+from english_agent.metrics import LEARNERS_ERASED
 from english_agent.models.cefr import Cefr
 from english_agent.models.schedule import LearnerSchedule, local_now, local_today, parse_clock, valid_timezone
 from english_agent.models.storage import MAX_INTEREST_LENGTH, MAX_INTERESTS, LearnerGoal, LearnerRecord
@@ -58,7 +59,8 @@ HELP = (
     "• /goal — зачем ты учишь английский\n"
     "• /interests футбол, IT — темы для упражнений\n"
     "• /pause и /resume — приостановить и продолжить уроки\n"
-    "• /status — текущие настройки"
+    "• /status — текущие настройки\n"
+    "• /forget — удалить все свои данные"
 )
 BAD_TIME = "Напиши время в формате ЧЧ:ММ, например: /{command} 09:30"
 BAD_TIMEZONE = "Не знаю такой часовой пояс. Пример: /timezone Europe/Moscow или /timezone Asia/Vladivostok"
@@ -72,6 +74,11 @@ UNAVAILABLE_LEVEL = "Этот уровень пока недоступен."
 LEVEL_PREFIX = "level:"
 ASK_USAGE = "Напиши вопрос после команды, например: /ask почему здесь has, а не have?"
 NO_PLAN_YET = "На сегодня плана ещё нет: он появится вместе с уроком."
+FORGET_PREFIX = "forget:"
+FORGET_PROMPT = "Удалить все твои данные: прогресс, ответы, ошибки и настройки? Вернуть их будет нельзя."
+FORGOTTEN = "Готово: твои данные удалены. Захочешь начать заново — /start."
+FORGET_CANCELLED = "Хорошо, ничего не удаляю."
+NOTHING_TO_FORGET = "Удалять нечего: твоих данных у меня нет."
 GOAL_PREFIX = "goal:"
 GOAL_PROMPT = "Зачем ты учишь английский? От этого зависит, какие темы пойдут первыми."
 GOALS: dict[LearnerGoal, str] = {
@@ -111,6 +118,7 @@ COMMANDS: list[tuple[str, str]] = [
     ("pause", "Приостановить уроки"),
     ("resume", "Продолжить уроки"),
     ("status", "Текущие настройки"),
+    ("forget", "Удалить все мои данные"),
 ]
 
 
@@ -121,6 +129,14 @@ def level_keyboard(available: list[str]) -> InlineKeyboardMarkup:
 
 def goal_keyboard() -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text=label, callback_data=f"{GOAL_PREFIX}{goal}")] for goal, label in GOALS.items()]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def forget_keyboard() -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="Да, удалить всё", callback_data=f"{FORGET_PREFIX}yes")],
+        [InlineKeyboardButton(text="Отмена", callback_data=f"{FORGET_PREFIX}no")],
+    ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -280,6 +296,15 @@ async def _next_lesson(deps: BotDeps, learner: LearnerRecord) -> str:
     return NEXT_LESSON_SOON
 
 
+async def forget(message: Message, deps: BotDeps) -> None:
+    """/forget asks first: deleting is the one thing here that cannot be taken back."""
+    chat_id = str(message.chat.id)
+    if await deps.stores.learners.get(chat_id) is None:
+        await deps.sender.send_text(chat_id, NOTHING_TO_FORGET)
+        return
+    await deps.sender.send_text(chat_id, FORGET_PROMPT, reply_markup=forget_keyboard())
+
+
 async def status(message: Message, deps: BotDeps) -> None:
     chat_id = str(message.chat.id)
     await deps.sender.send_text(chat_id, render_status(await _learner(deps, chat_id)))
@@ -354,6 +379,25 @@ async def pick_goal(callback: CallbackQuery, deps: BotDeps) -> None:
         await deps.sender.edit_text(chat_id, message.message_id, f"✅ Цель: <b>{label}</b>. Поменять — /goal.")
 
 
+async def confirm_forget(callback: CallbackQuery, deps: BotDeps) -> None:
+    """The answer to /forget's question: delete the learner with everything recorded about them, or nothing."""
+    message = callback.message
+    chat_id = str(message.chat.id if message is not None else callback.from_user.id)
+    if (callback.data or "").removeprefix(FORGET_PREFIX) != "yes":
+        outcome = FORGET_CANCELLED
+    elif await deps.stores.learners.erase(chat_id):
+        LEARNERS_ERASED.inc()
+        log.info("a learner's data was deleted on their request")
+        outcome = FORGOTTEN
+    else:
+        outcome = NOTHING_TO_FORGET
+    await callback.answer()
+    if message is not None and not isinstance(message, InaccessibleMessage):
+        await deps.sender.edit_text(chat_id, message.message_id, outcome)  # the question and its buttons go
+    else:
+        await deps.sender.send_text(chat_id, outcome)
+
+
 async def dispute(callback: CallbackQuery, deps: BotDeps) -> None:
     answer_id = (callback.data or "").removeprefix(DISPUTE_PREFIX)
     disputed = answer_id.isdigit() and await deps.stores.practice.dispute(int(answer_id))
@@ -426,11 +470,13 @@ def build_router() -> Router:
     router.message.register(set_interests, Command("interests"))
     router.message.register(pause, Command("pause", "resume"))
     router.message.register(status, Command("status"))
+    router.message.register(forget, Command("forget"))
     router.message.register(text, F.text & ~F.text.startswith("/"))
     router.message.register(anything_else)
     router.callback_query.register(pick_level, F.data.startswith(LEVEL_PREFIX))
     router.callback_query.register(pick_goal, F.data.startswith(GOAL_PREFIX))
     router.callback_query.register(dispute, F.data.startswith(DISPUTE_PREFIX))
+    router.callback_query.register(confirm_forget, F.data.startswith(FORGET_PREFIX))
     router.callback_query.register(feedback_button, F.data.startswith(feedback.PREFIX))
     router.callback_query.register(other_button)
     router.poll_answer.register(poll_answer)

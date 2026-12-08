@@ -15,7 +15,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any, Protocol
 from typing import cast as narrow
 
-from sqlalchemy import CursorResult, cast, func, or_, select, tuple_, update
+from sqlalchemy import CursorResult, cast, delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -156,6 +156,8 @@ class LearnerStore(Protocol):
     async def set_interests(self, telegram_chat_id: str, interests: list[str]) -> LearnerRecord | None: ...
 
     async def claim_digest(self, learner_id: int, sunday: date) -> bool: ...
+
+    async def erase(self, telegram_chat_id: str) -> bool: ...
 
 
 class LessonStore(Protocol):
@@ -921,6 +923,17 @@ class LearnerRepo:
     async def set_interests(self, telegram_chat_id: str, interests: list[str]) -> LearnerRecord | None:
         """Replace the learner's interests (already parsed: see `bot.handlers.parse_interests`)."""
         return await self._change(telegram_chat_id, interests=interests)
+
+    async def erase(self, telegram_chat_id: str) -> bool:
+        """Delete the learner and, by the tables' cascades, everything recorded about them.
+
+        Lessons sent, answers, grades, errors, cards, evidence, plans, profiles, the Mentor's memory,
+        exams and personal exercises go with the row. What stays is shared and names nobody: the
+        topics' content, the items, the difficulty of bank questions. False for an unknown chat.
+        """
+        statement = delete(LearnerRow).where(LearnerRow.telegram_chat_id == telegram_chat_id).returning(LearnerRow.id)
+        async with session_scope(self._sessions) as session:
+            return await session.scalar(statement) is not None
 
     async def claim_digest(self, learner_id: int, sunday: date) -> bool:
         """Take the week's digest for sending; False when it was claimed already (a job delivered twice)."""

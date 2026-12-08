@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from english_agent.items import core_item_from_lesson
@@ -41,7 +41,7 @@ from english_agent.storage import (
     SessionFactory,
     session_scope,
 )
-from english_agent.storage.orm import ErrorRow, EvidenceRow, LessonRow, ReviewLogRow
+from english_agent.storage.orm import Base, ErrorRow, EvidenceRow, ItemRow, LessonRow, QuestionStatRow, ReviewLogRow
 from english_agent.versions import SCHEMA_VERSIONS
 
 DAY = date(2026, 11, 3)
@@ -560,6 +560,35 @@ async def test_daily_answers_are_counted_on_the_learners_own_calendar(sessions: 
         (date(2026, 11, 3), 2, 1),
         (date(2026, 11, 4), 1, 1),
     ]
+
+
+async def test_erasing_a_learner_takes_everything_recorded_about_them(sessions: SessionFactory, lesson: Lesson) -> None:
+    practice, _, _ = await _quiz_setup(sessions, lesson)
+    # A wrong answer leaves a trace in most tables: the answer, an error, evidence, a card, its log, the ability.
+    assert await practice.record_poll_answer("p0", "42", wrong_option(lesson, 0)) is not None
+    learners = LearnerRepo(sessions)
+    learner, other = await learners.get("42"), await learners.get_or_create("43", "A2")
+    assert learner is not None
+    at = datetime(2026, 11, 3, 6, 0, tzinfo=UTC)
+    for owner in (learner, other):
+        plan = DayPlan(learner_id=owner.id, plan_date=DAY, day_type="review_day", source="fallback", created_at=at)
+        await PlanRepo(sessions).commit(plan, now=at)
+
+    assert await learners.erase("42") is True
+    assert await learners.erase("42") is False  # nobody left to erase
+
+    async def rows(table: Any, *where: Any) -> int:
+        async with session_scope(sessions) as session:
+            return int(await session.scalar(select(func.count()).select_from(table).where(*where)) or 0)
+
+    for table in Base.metadata.sorted_tables:
+        if "learner_id" in table.c:
+            assert await rows(table, table.c.learner_id == learner.id) == 0, table.name
+    for name in ("lessons", "practice_deliveries", "quiz_polls", "review_logs"):  # what hung on their rows
+        assert await rows(Base.metadata.tables[name]) == 0, name
+    # What is shared names nobody and stays; another learner is untouched.
+    assert await rows(ItemRow) == 1 and await rows(QuestionStatRow) == 1
+    assert await rows(Base.metadata.tables["day_plans"]) == 1 and await learners.get("43") is not None
 
 
 async def test_the_weekly_digest_is_claimed_once_per_sunday(sessions: SessionFactory) -> None:
