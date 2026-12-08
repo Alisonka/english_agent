@@ -149,6 +149,26 @@ tests:
             exp_annotations:
               summary: "Claude API spend is $192 over the last 24 hours"
 
+  - name: a reached model budget is reported with what stopped
+    interval: 1m
+    input_series:
+      - series: 'english_agent_llm_budget_refusals_total{scope="background", service="worker"}'
+        values: "0x10 0+3x10" # ten quiet minutes, then refused calls
+      - series: 'english_agent_llm_budget_refusals_total{scope="interactive", service="worker-interactive"}'
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ClaudeBudgetReached
+      - eval_time: 14m
+        alertname: ClaudeBudgetReached
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              scope: background
+            exp_annotations:
+              summary: "The day's model budget is reached: background model calls are refused"
+              description: "Until midnight UTC topics are not written and the rules plan the days; raise LLM_DAILY_BUDGET_USD if the spend is expected."
+
   - name: a Mentor that mostly falls back is reported
     interval: 1h
     input_series:

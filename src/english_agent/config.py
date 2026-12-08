@@ -128,6 +128,9 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=120.0, gt=0)
     llm_max_retries: int = Field(default=4, ge=0)
     llm_max_concurrency: int = Field(default=3, ge=1)
+    # What the model may cost in a UTC day, all processes together (estimated prices); 0: no ceiling.
+    # Background work stops at 80 % of it, so gradings and tutor answers keep the rest (llm/spend.py).
+    llm_daily_budget_usd: float = Field(default=0, ge=0)
 
     # Background jobs: how often a failing job is retried, and when a claimed piece of work
     # (a lesson being sent, a lesson being written) is considered abandoned by a dead worker.

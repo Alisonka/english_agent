@@ -15,7 +15,7 @@ from english_agent.config import Settings
 from english_agent.grading import Grader, make_grader
 from english_agent.health import beat
 from english_agent.jobs.dedup import Deduper, RedisDeduper
-from english_agent.llm import make_client
+from english_agent.llm import make_client, spend
 from english_agent.mentor import MentorRepos
 from english_agent.pipeline import Runtime
 from english_agent.reflector import Reflector, make_reflector
@@ -67,13 +67,21 @@ async def open_worker_deps(settings: Settings) -> WorkerDeps:
         sender = Sender(bot)
         sessions = make_session_factory(engine)
         scheduler = make_scheduler(settings)
+        alerts = Alerter(sender, settings.admin_chat_id)
+
+        async def budget_reached(message: str) -> None:
+            await alerts.alert("model budget", message)
+
+        # Every Claude call of this process counts against the day's budget and is refused past it.
+        spend.install(spend.make_daily_budget(settings, redis, budget_reached))
+        stack.callback(spend.install, None)
         runtime = Runtime(
             settings,
             sql_stores(sessions, scheduler),
             sender,
             client=client,
             sitemaps=RedisSitemapCache(redis, ttl_days=settings.sitemap_ttl_days),
-            alerts=Alerter(sender, settings.admin_chat_id),
+            alerts=alerts,
         )
         return WorkerDeps(
             runtime,

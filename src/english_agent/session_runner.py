@@ -29,7 +29,15 @@ from anthropic import AsyncAnthropic
 
 from english_agent.config import Settings
 from english_agent.critic import STEP_FIELDS, SUMMARY_FIELDS, review_step, review_summary, revision_feedback
-from english_agent.llm import AnthropicLLM, AssistantTurn, ChatLLM, LLMStopped, LLMWriteError, make_client
+from english_agent.llm import (
+    AnthropicLLM,
+    AssistantTurn,
+    ChatLLM,
+    LLMStopped,
+    LLMUnavailable,
+    LLMWriteError,
+    make_client,
+)
 from english_agent.llm.agent_loop import Budget
 from english_agent.metrics import CONTENT_RUNS, REVIEW_ISSUES, REVIEWS
 from english_agent.models.cefr import Cefr
@@ -57,6 +65,9 @@ class TopicSession:
 
     content: TopicContent | None
     report: RunReport
+    # The model was not there (an outage, the day's budget) before a single call was made: the run
+    # says nothing about the topic and is not one of its attempts.
+    never_started: bool = False
 
 
 class _Meter(Budget):
@@ -331,6 +342,7 @@ async def run_topic_session(
     content: TopicContent | None = None
     outcome: RunOutcome
     error: str | None
+    never_started = False
     with get_tracer().start_as_current_span("topic.run", **own_trace_when_unsampled()) as span:
         span.set_attribute("topic.id", topic.id)
         span.set_attribute("topic.cefr", cefr)
@@ -351,6 +363,7 @@ async def run_topic_session(
         except Exception as raised:  # unattended run: every failure becomes a report, not a crash
             cause = _first_error(raised)
             outcome, error = "failed", f"{type(cause).__name__}: {cause}"
+            never_started = isinstance(cause, LLMUnavailable) and meter.calls == 0
             span.record_exception(cause)
         report = RunReport(
             outcome=outcome,
@@ -366,4 +379,4 @@ async def run_topic_session(
         span.set_attribute("run.cost_usd", report.cost_usd)
         span.set_attribute("run.revisions", report.revisions)
         CONTENT_RUNS.labels(outcome).inc()
-        return TopicSession(content, report)
+        return TopicSession(content, report, never_started)

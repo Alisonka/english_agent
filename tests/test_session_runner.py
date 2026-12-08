@@ -6,7 +6,7 @@ import pytest
 
 import english_agent.session_runner as runner
 from conftest import topic_content_payload
-from english_agent.llm import AssistantTurn, ToolCall, Usage
+from english_agent.llm import AssistantTurn, LLMBudgetExceeded, ToolCall, Usage
 from english_agent.llm.agent_loop import BudgetExceeded
 from english_agent.models.curriculum import CurriculumTopic
 from english_agent.models.review import ReviewIssue, StepReview, SummaryReview
@@ -184,6 +184,28 @@ async def test_research_without_notes_is_a_not_found_run(monkeypatch: pytest.Mon
     session = await run()
     assert session.content is None
     assert session.report.outcome == "not_found" and session.report.error == NOT_FOUND_MESSAGE
+
+
+async def test_a_run_the_models_absence_ended_before_its_first_call_never_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class AbsentModel:
+        def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+        async def run(self, topic: CurriculumTopic) -> ResearchResult:
+            raise LLMBudgetExceeded("$10.00 spent today")
+
+    monkeypatch.setattr(runner, "ResearchAgent", AbsentModel)
+    monkeypatch.setattr(runner, "AnthropicLLM", lambda *a, **k: object())
+    absent = await run()
+    assert absent.content is None and absent.never_started
+    assert absent.report.outcome == "failed" and absent.report.error == "LLMBudgetExceeded: $10.00 spent today"
+
+
+async def test_a_run_that_failed_on_its_own_merits_is_an_attempt(stages: Stages) -> None:
+    stages.step_reviews[(1, "main")] = [REVISE, REVISE]
+    rejected = await run()
+    assert rejected.content is None and not rejected.never_started
 
 
 def priced(cost: float) -> AssistantTurn:

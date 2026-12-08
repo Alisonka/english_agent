@@ -496,8 +496,12 @@ class FakeContents:
             run=run,
         )
 
-    async def fail(self, content_id: int, reason: str, *, run: RunReport | None = None) -> LessonContentRecord:
-        return self._update(content_id, status="failed", error=reason, run=run)
+    async def fail(
+        self, content_id: int, reason: str, *, run: RunReport | None = None, attempted: bool = True
+    ) -> LessonContentRecord:
+        row = next(r for r in self.rows.values() if r.id == content_id)
+        attempts = row.attempts if attempted else max(row.attempts - 1, 0)
+        return self._update(content_id, status="failed", error=reason, run=run, attempts=attempts)
 
     async def get(self, content_id: int) -> LessonContentRecord | None:
         return next((row for row in self.rows.values() if row.id == content_id), None)

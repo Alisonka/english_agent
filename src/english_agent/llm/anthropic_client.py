@@ -17,7 +17,10 @@ SDK retries 408/409/429/5xx/overloaded and connection errors `LLM_MAX_RETRIES`
 times with backoff. What still fails is raised as `LLMUnavailable` (retry the
 job later) or `LLMRejected` (do not). A per-event-loop semaphore keeps at most
 `LLM_MAX_CONCURRENCY` requests of the process in flight, so a burst of lessons
-or grades queues here instead of tripping the account's rate limit.
+or grades queues here instead of tripping the account's rate limit. With
+`LLM_DAILY_BUDGET_USD` set, a call is refused (`LLMBudgetExceeded`, an
+`LLMUnavailable`) once the day's spend of all processes reaches this
+process's share of it (`llm/spend.py`).
 
 Prompt caching has two breakpoints. The system prompt carries an explicit one:
 tools and system are the same for every call of a stage, so a grade, a review
@@ -41,6 +44,7 @@ import anthropic
 from anthropic import AsyncAnthropic
 
 from english_agent.config import Settings
+from english_agent.llm import spend
 from english_agent.llm.base import AssistantTurn, LLMRejected, LLMStopped, LLMUnavailable, ToolCall, Usage
 from english_agent.llm.pricing import estimate_cost_usd
 from english_agent.metrics import LLM_COST, LLM_ERRORS, LLM_TOKENS
@@ -186,6 +190,13 @@ class AnthropicLLM:
             span.set_attribute("gen_ai.system", "anthropic")
             span.set_attribute("gen_ai.request.model", self.model)
             span.set_attribute("gen_ai.request.max_tokens", self.max_tokens)
+            budget = spend.current()
+            if budget is not None:
+                try:
+                    await budget.check()
+                except spend.LLMBudgetExceeded:
+                    span.set_attribute("error.type", "LLMBudgetExceeded")
+                    raise
             if system and span.is_recording():
                 # The same fingerprint as in the stored output's provenance: groups calls by prompt version.
                 span.set_attribute("english_agent.prompt_fingerprint", fingerprint_text(system))
@@ -242,6 +253,8 @@ class AnthropicLLM:
                 if cost is not None:
                     LLM_COST.labels(self.model).inc(cost)
                     span.set_attribute("gen_ai.usage.cost", round(cost, 6))  # USD
+                    if budget is not None:
+                        await budget.add(cost)
                 reported = Usage(
                     input_tokens=usage.input_tokens,
                     output_tokens=usage.output_tokens,

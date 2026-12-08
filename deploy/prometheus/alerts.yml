@@ -85,6 +85,15 @@ groups:
         annotations:
           summary: "Claude API spend is ${{ $value | printf \"%.0f\" }} over the last 24 hours"
 
+      - alert: ClaudeBudgetReached
+        # LLM_DAILY_BUDGET_USD: background work stops at 80 % of it, what learners wait for at 100 %.
+        expr: sum by (scope) (increase(english_agent_llm_budget_refusals_total[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The day's model budget is reached: {{ $labels.scope }} model calls are refused"
+          description: "Until midnight UTC topics are not written and the rules plan the days; raise LLM_DAILY_BUDGET_USD if the spend is expected."
+
       - alert: TelegramFloodControl
         expr: sum(increase(english_agent_telegram_retry_after_seconds_total[10m])) > 120
         labels:

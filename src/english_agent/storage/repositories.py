@@ -234,7 +234,9 @@ class LessonContentStore(Protocol):
         self, content_id: int, content: Lesson | TopicContent, *, run: RunReport | None = None
     ) -> LessonContentRecord: ...
 
-    async def fail(self, content_id: int, reason: str, *, run: RunReport | None = None) -> LessonContentRecord: ...
+    async def fail(
+        self, content_id: int, reason: str, *, run: RunReport | None = None, attempted: bool = True
+    ) -> LessonContentRecord: ...
 
     async def get(self, content_id: int) -> LessonContentRecord | None: ...
 
@@ -1363,12 +1365,18 @@ class LessonContentRepo:
             await session.flush()
             return LessonContentRecord.model_validate(row)
 
-    async def fail(self, content_id: int, reason: str, *, run: RunReport | None = None) -> LessonContentRecord:
+    async def fail(
+        self, content_id: int, reason: str, *, run: RunReport | None = None, attempted: bool = True
+    ) -> LessonContentRecord:
+        """Record a failed run. `attempted=False`: the run never reached the model (an outage, the
+        day's budget), so it is not one of the topic's attempts; the cool-down before the next still holds."""
         async with session_scope(self._sessions) as session:
             row = await session.get_one(LessonContentRow, content_id, with_for_update=True)
             if row.status != "ready":  # a late failure never overwrites content another worker finished
                 row.status, row.error = "failed", reason
                 row.run = run.model_dump(mode="json") if run is not None else None
+                if not attempted:
+                    row.attempts = max(row.attempts - 1, 0)
             await session.flush()
             return LessonContentRecord.model_validate(row)
 

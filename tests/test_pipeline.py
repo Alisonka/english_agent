@@ -775,6 +775,29 @@ async def test_a_topic_whose_every_attempt_failed_is_skipped(
     assert lessons.rows[(learner.id, START)].topic_id == ordered[1]
 
 
+async def test_a_day_without_the_model_does_not_cost_a_topic_its_attempts(
+    run_tick: Tick, monkeypatch: pytest.MonkeyPatch, fake_telegram: None, sent: Sent
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    settings = make_settings(telegram_bot_token="123:TOKEN", job_max_attempts=1)
+    first = load_curriculum().topic_ids()[0]
+    absent = TopicSession(None, RunReport(outcome="failed", error="LLMBudgetExceeded: $10 spent"), never_started=True)
+    monkeypatch.setattr(pipeline, "run_topic_session", returns(absent))
+
+    await run_tick(stores, msk(9, 0), settings)  # the budget is spent: no topic today
+
+    assert lessons.rows[(learner.id, START)].status == "skipped" and "не получился" in sent[-1]["text"]
+    [content] = fake_contents(stores).rows.values()
+    assert (content.status, content.attempts) == ("failed", 0)
+
+    monkeypatch.setattr(pipeline, "run_topic_session", echo_topic())
+    await run_tick(stores, msk(9, 0, START + timedelta(days=1)), settings)  # the model is back
+
+    tomorrow = lessons.rows[(learner.id, START + timedelta(days=1))]
+    assert (tomorrow.status, tomorrow.topic_id) == ("sent", first)  # the same topic, not the one after it
+
+
 # --- interrupted deliveries ----------------------------------------------------------
 
 
