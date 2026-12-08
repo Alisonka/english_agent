@@ -8,11 +8,12 @@ from __future__ import annotations
 from collections import Counter
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import DateTime, cast, func, select
 
-from english_agent.models.ops import ContentRun, DayLine, FeedbackView, Overview, StepFeedback
+from english_agent.models.ops import ContentRun, DayLine, FeedbackView, Overview, ProductView, StepFeedback
 from english_agent.models.practice import TranslationGrade
 from english_agent.models.run import RunReport
+from english_agent.srs import GOOD
 from english_agent.storage.db import SessionFactory, session_scope
 from english_agent.storage.orm import (
     ContentOrderRow,
@@ -24,8 +25,12 @@ from english_agent.storage.orm import (
     PracticeDeliveryRow,
     QuizAnswerRow,
     QuizPollRow,
+    ReviewLogRow,
     TranslationAnswerRow,
 )
+from english_agent.storage.repositories import GRADED_KINDS
+
+RETENTION_DAYS = (7, 30)
 
 
 def learner_state(*, active: bool, paused: bool, started: bool, reason: str | None) -> str:
@@ -187,6 +192,99 @@ class OpsRepo:
                 quizzes={word: count for word, count in quizzes if word is not None},
                 steps=[StepFeedback(item_key=key, clear=clear, unclear=bad) for key, clear, bad in steps],
                 asked_about={topic: count for topic, count in asked if topic is not None},
+            )
+
+    async def product(self, since: datetime, today: date) -> ProductView:
+        """What learners did with what they were sent since `since`, and how many of them stay."""
+        sent = (PracticeDeliveryRow.sent_at.is_not(None), PracticeDeliveryRow.sent_at >= since)
+        voted = (
+            select(QuizAnswerRow.id)
+            .join(QuizPollRow, QuizPollRow.id == QuizAnswerRow.poll_id)
+            .where(QuizPollRow.delivery_id == PracticeDeliveryRow.id)
+            .exists()
+        )
+        before = ReviewLogRow.payload["before"]
+        was_due = cast(before["due_at"].astext, DateTime(timezone=True)) <= ReviewLogRow.reviewed_at
+        async with session_scope(self._sessions) as session:
+            steps = await session.scalar(
+                select(func.count())
+                .select_from(LessonRow)
+                .where(LessonRow.status == "sent", LessonRow.sent_at >= since)
+            )
+            quizzes = (
+                await session.execute(
+                    select(
+                        func.count(),
+                        func.count().filter(voted),
+                        func.count().filter(PracticeDeliveryRow.completed_at.is_not(None)),
+                    ).where(PracticeDeliveryRow.kind == "quiz", *sent)
+                )
+            ).one()
+            translations = (
+                await session.execute(
+                    select(
+                        func.count(),
+                        func.count(TranslationAnswerRow.id),
+                        func.count().filter(TranslationAnswerRow.status == "graded"),
+                    )
+                    .select_from(PracticeDeliveryRow)
+                    .outerjoin(TranslationAnswerRow, TranslationAnswerRow.delivery_id == PracticeDeliveryRow.id)
+                    .where(PracticeDeliveryRow.kind == "translation", *sent)
+                )
+            ).one()
+            day_type = DayPlanRow.plan["day_type"].astext
+            day_types = await session.execute(
+                select(day_type, func.count())
+                .where(DayPlanRow.plan_date >= since.date(), day_type.is_not(None))
+                .group_by(day_type)
+            )
+            reviews = (
+                await session.execute(
+                    select(func.count(), func.count().filter(ReviewLogRow.rating >= GOOD)).where(
+                        ReviewLogRow.reviewed_at >= since, before["reviews"].as_integer() > 0, was_due
+                    )
+                )
+            ).one()
+            sentences = (
+                await session.execute(
+                    select(func.count(), func.count().filter(EvidenceRow.cancelled_at.is_not(None))).where(
+                        EvidenceRow.kind == "translation_sentence", EvidenceRow.occurred_at >= since
+                    )
+                )
+            ).one()
+            disputes = await session.scalar(
+                select(func.count())
+                .select_from(EvidenceRow)
+                .where(EvidenceRow.kind == "dispute", EvidenceRow.occurred_at >= since)
+            )
+            retention: dict[str, dict[str, int]] = {}
+            for days in RETENTION_DAYS:
+                stayed = (
+                    select(EvidenceRow.id)
+                    .where(
+                        EvidenceRow.learner_id == LearnerRow.id,
+                        EvidenceRow.kind.in_(GRADED_KINDS),
+                        func.date(EvidenceRow.occurred_at) >= LearnerRow.curriculum_started_on + days,
+                    )
+                    .exists()
+                )
+                started, kept = (
+                    await session.execute(
+                        select(func.count(), func.count().filter(stayed)).where(
+                            LearnerRow.curriculum_started_on <= today - timedelta(days=days)
+                        )
+                    )
+                ).one()
+                retention[f"D{days}"] = {"started": started, "stayed": kept}
+            return ProductView(
+                since=since.date(),
+                steps_sent=int(steps or 0),
+                quizzes=dict(zip(("sent", "answered", "finished"), quizzes, strict=True)),
+                translations=dict(zip(("sent", "answered", "graded"), translations, strict=True)),
+                day_types={kind: count for kind, count in day_types if kind is not None},
+                due_reviews=dict(zip(("answered", "right"), reviews, strict=True)),
+                grading={"sentences": sentences[0], "disputes": int(disputes or 0), "overturned": sentences[1]},
+                retention=retention,
             )
 
     async def content_runs(self, status: str, limit: int) -> list[ContentRun]:

@@ -78,6 +78,21 @@ class FeedbackView(BaseModel):
     asked_about: dict[str, int]  # topic -> learners who asked the tutor about it, the most asked first
 
 
+class ProductView(BaseModel):
+    """How the course is doing since a day: do learners answer, stay, remember, and accept their grades."""
+
+    since: date
+    steps_sent: int
+    quizzes: dict[str, int]  # "sent", "answered" (at least one vote), "finished" (every question)
+    translations: dict[str, int]  # "sent", "answered", "graded"
+    day_types: dict[str, int]  # the days planned since then, by day type
+    # Reviews of a card that was due, answered right: what the schedule aims at FSRS_DESIRED_RETENTION.
+    due_reviews: dict[str, int]  # "answered", "right"
+    grading: dict[str, int]  # "sentences" graded, "disputes", sentences "overturned" by the Arbiter
+    # Of every learner who started at least N days ago, those who answered on day N or later (all time).
+    retention: dict[str, dict[str, int]]  # "D7" | "D30" -> {"started", "stayed"}
+
+
 class ContentRun(BaseModel):
     content_id: int
     topic_id: str
