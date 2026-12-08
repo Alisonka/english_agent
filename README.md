@@ -151,7 +151,12 @@ flowchart LR
   [evals/datasets/](evals/datasets/)): decision scenarios the policy and the Mentor are scored on,
   synthetic learners with a planted gap to compare deciders over weeks, and golden sets of known
   false claims the Critic must catch. `uv run python -m english_agent.scenarios` runs the rules
-  on the scenario set and fails when one they must pass does not.
+  on the scenario set and fails when one they must pass does not. The translation grader has a
+  labelled set of its own ([grader_eval.py](src/english_agent/grader_eval.py),
+  `evals/datasets/translations-v1.yaml`): `uv run python -m english_agent.grader_eval --max-cost 1`
+  grades it with the real prompt and model and counts the right answers marked wrong (the
+  failure that costs a learner's trust) and the wrong ones let through; run it before and after
+  any change to the grader.
 
 ## Reproducibility (provenance)
 
@@ -799,6 +804,7 @@ src/english_agent/
 
   # evaluation
   scenarios.py      # decision scenarios; simulator.py: synthetic learners; mentor_eval.py: the Mentor on both
+  grader_eval.py    # the translation grader on a labelled set: right answers rejected, wrong ones accepted
 
   # the process
   ops.py            # the operator's read-only views; ops_mcp.py: an MCP server over them
@@ -814,7 +820,7 @@ migrations/         # Alembic migrations
 deploy/             # Prometheus scrape config and alert rules, Alertmanager, Grafana; systemd backup units
 scripts/            # pg_backup.sh, fake_telegram.py and soak.py (load test)
 curriculum/         # topics of A2, B1, B2 and C1, and the prerequisites between them
-evals/datasets/     # golden sets and the Mentor's decision scenarios
+evals/datasets/     # the golden set, the Mentor's decision scenarios, the labelled translations
 tests/              # test suite
 ```
 
