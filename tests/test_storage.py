@@ -792,6 +792,32 @@ async def test_unfinished_past_days_are_closed(sessions: SessionFactory) -> None
     assert state.status == "skipped"
 
 
+async def test_delivered_days_are_the_days_something_went_out(sessions: SessionFactory, lesson: Lesson) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    lessons = LessonRepo(sessions)
+
+    def ago(days: int) -> date:
+        return DAY - timedelta(days=days)
+
+    async def practice_day(day: date, day_type: str) -> None:
+        await lessons.record_practice_day(learner.id, day, day_type=day_type, cefr="A2", curriculum_version=1)
+
+    await lessons.record_sent(learner.id, ago(9), lesson, [1], curriculum_version=1)
+    await practice_day(ago(8), "review_day")
+    await practice_day(ago(3), "paused")  # the marker of a pause is no delivery
+    await lessons.record_failed(
+        learner.id, ago(2), topic_id="there_is_are", cefr="A2", reason="boom", curriculum_version=1
+    )
+    await practice_day(ago(1), "light_day")
+    await lessons.record_sent(learner.id, DAY, lesson, [2], curriculum_version=1)  # not before DAY
+
+    days = await lessons.delivered_days(learner.id, DAY)
+
+    assert [(day.day, day.kind) for day in days] == [(ago(9), "step"), (ago(8), "review_day"), (ago(1), "light_day")]
+    assert [day.day for day in await lessons.delivered_days(learner.id, DAY, limit=2)] == [ago(8), ago(1)]
+    assert await lessons.delivered_days(learner.id + 1, DAY) == []
+
+
 async def test_grading_attempts_are_counted_and_stale_ones_found(sessions: SessionFactory, lesson: Lesson) -> None:
     practice, lesson_id, _ = await _quiz_setup(sessions, lesson)
     delivery = await practice.claim_delivery(lesson_id, "translation", 3)
@@ -982,3 +1008,7 @@ async def test_an_exam_answer_is_evidence_and_moves_the_ability(sessions: Sessio
     assert evidence.kind == "exam_answer" and evidence.payload["question_key"] == key and "elo" in evidence.payload
     assert await EvidenceRepo(sessions).question_keys(learner.id) == {key}
     assert await exams.last_exam_on(learner.id) == DAY
+    # A placement test examines nothing: its topics stay open to a checkpoint exam.
+    await exams.create(learner.id, DAY, ["have_got"], 0.0, pool, kind="placement")
+    assert await exams.examined_topics(learner.id) == {"there_is_are"}
+    assert await exams.examined_topics(learner.id + 1) == set()

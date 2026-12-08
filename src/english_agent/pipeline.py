@@ -33,8 +33,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from english_agent.alerts import Alerter
 from english_agent.config import Settings, get_settings
 from english_agent.content import content_key, worker_id
-from english_agent.day_plan import fallback_plan
-from english_agent.examiner import start_exam
+from english_agent.day_plan import EXAM_BLOCK, REVIEW_DAY_DUE, DaySignals, exam_candidates, fallback_plan, rule_day
+from english_agent.examiner import MIN_UNSEEN, start_exam, unseen_counts
 from english_agent.items import step_item_from
 from english_agent.logs import bind, configure_logging
 from english_agent.metrics import LEARNERS_PAUSED, LESSONS_FAILED, LESSONS_SENT
@@ -44,7 +44,7 @@ from english_agent.models.curriculum import Curriculum, CurriculumTopic, all_top
 from english_agent.models.plan import DayPlan, StepChoice
 from english_agent.models.schedule import local_now
 from english_agent.models.storage import ErrorRecord, ItemAccuracy, LearnerRecord, LessonContentRecord, LessonRecord
-from english_agent.policies import DEFAULT_QUIZ_SIZE, PAUSE_GAP, quiz_size_for
+from english_agent.policies import DEFAULT_QUIZ_SIZE, PAUSE_GAP, exam_date_violations, quiz_size_for, return_day
 from english_agent.practice import deliver_review_day
 from english_agent.profile import current_reflection, weak_points_for_topic
 from english_agent.progression import NextStep, TopicProgress, is_done, reteach_candidate, topic_progress
@@ -455,7 +455,9 @@ async def _day_plan(
             return await build_fallback_plan(runtime, learner, level, curriculum, progress, accuracy, today, now)
         if record.plan.day_type not in ("new_topic", "continue_topic"):
             return record.plan
-        fresh = await build_fallback_plan(runtime, learner, level, curriculum, progress, accuracy, today, now)
+        fresh = await build_fallback_plan(
+            runtime, learner, level, curriculum, progress, accuracy, today, now, rule_days=False
+        )
         return fresh if fresh is not None and fresh.day_type == "reteach" else record.plan
     plan = await build_fallback_plan(runtime, learner, level, curriculum, progress, accuracy, today, now)
     if plan is None:
@@ -477,14 +479,17 @@ async def _sendable(stores: Stores, choice: StepChoice, progress: dict[str, Topi
     return content.topic.steps[0].topic_id == choice.topic_id and choice.step_index <= len(content.topic.steps)
 
 
-async def fallback_for_day(runtime: Runtime, learner: LearnerRecord, day: date, now: datetime) -> DayPlan | None:
-    """The deterministic plan for `day` from the learner's current progress (not committed)."""
+async def next_course_step(runtime: Runtime, learner: LearnerRecord, day: date, now: datetime) -> DayPlan | None:
+    """The course's next step from the learner's current progress (not committed): what to write ahead.
+
+    A rule day may come before it, but the step is the content the learner needs next either way.
+    """
     level = learner.cefr
     curriculum = load_curriculum(level)
     sent = await runtime.stores.lessons.sent_steps(learner.id, level)
     progress = topic_progress(sent)
     accuracy = await _step_accuracy(runtime.stores, learner.id, [step.item_key for step in sent])
-    return await build_fallback_plan(runtime, learner, level, curriculum, progress, accuracy, day, now)
+    return await build_fallback_plan(runtime, learner, level, curriculum, progress, accuracy, day, now, rule_days=False)
 
 
 async def build_fallback_plan(
@@ -496,12 +501,15 @@ async def build_fallback_plan(
     accuracy: dict[str, ItemAccuracy],
     today: date,
     now: datetime,
+    *,
+    rule_days: bool = True,
 ) -> DayPlan | None:
+    """The deterministic policy's plan for `today`; with `rule_days` off, the course's next step alone."""
     stores, settings = runtime.stores, runtime.settings
     skipped = await stores.contents.unavailable_topics(
         level, curriculum.version, content_key(settings), max_attempts=settings.job_max_attempts
     )
-    return fallback_plan(
+    course = fallback_plan(
         learner_id=learner.id,
         day=today,
         cefr=level,
@@ -512,6 +520,48 @@ async def build_fallback_plan(
         accuracy=accuracy,
         known=await stores.knowledge.known_topics(learner.id, now),
         now=now,
+    )
+    if course is None or not rule_days:
+        return course
+    signals = await _day_signals(
+        stores, learner, curriculum, progress, today, now, boundary=course.day_type == "new_topic"
+    )
+    return rule_day(course, signals, curriculum) or course
+
+
+EXAM_SCAN = 2 * EXAM_BLOCK  # finished topics checked for unseen questions when looking for a block
+
+
+async def _day_signals(
+    stores: Stores,
+    learner: LearnerRecord,
+    curriculum: Curriculum,
+    progress: dict[str, TopicProgress],
+    today: date,
+    now: datetime,
+    *,
+    boundary: bool,
+) -> DaySignals:
+    """What the rule days are decided on: the latest days, the review debt and, where a new topic
+    would start (`boundary`), the block a checkpoint exam could cover."""
+    earlier = await stores.lessons.delivered_days(learner.id, today)
+    last = earlier[-1] if earlier else None
+    due = await stores.cards.due(learner.id, now, limit=REVIEW_DAY_DUE)
+    block: tuple[str, ...] = ()
+    # The cheap check first: most boundaries have no block of finished topics old enough to examine.
+    if boundary and len(exam_candidates(curriculum, progress, examined=(), day=today)) >= EXAM_BLOCK:
+        returned_on = return_day(sent_day.day for sent_day in earlier)
+        if not exam_date_violations(today, await stores.exams.last_exam_on(learner.id), returned_on):
+            examined = await stores.exams.examined_topics(learner.id)
+            candidates = exam_candidates(curriculum, progress, examined=examined, day=today)[:EXAM_SCAN]
+            unseen = await unseen_counts(stores, learner, candidates) if len(candidates) >= EXAM_BLOCK else {}
+            ready = [topic for topic in candidates if unseen.get(topic, 0) >= MIN_UNSEEN][:EXAM_BLOCK]
+            block = tuple(ready) if len(ready) == EXAM_BLOCK else ()
+    return DaySignals(
+        last_day=last.day if last is not None else None,
+        last_day_type=last.kind if last is not None else None,
+        due_reviews=len(due),
+        exam_topic_ids=block,
     )
 
 

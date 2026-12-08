@@ -58,6 +58,7 @@ class LearnerView:
     accuracy: dict[str, ItemAccuracy]
     known: set[str]
     days_away: int = 0
+    due_reviews: int = 0
     orders: dict[str, str] = field(default_factory=dict)  # an ordered lesson's topic id -> the topic it repairs
 
     def evidence(self) -> list[dict[str, Any]]:
@@ -97,7 +98,7 @@ class _OfflineSession:
             graph=self.graph,
             known_topics=frozenset(self._known()),
             studied_topics=frozenset(self.progress),
-            due_reviews=0,
+            due_reviews=view.due_reviews,
             ready_topics=frozenset({*all_topics(), *view.orders}),
             invalid_evidence=tuple(i for i in plan.evidence_ids if i not in valid),
             returned_on=view.day if timedelta(days=view.days_away) >= PAUSE_GAP else None,
@@ -126,7 +127,7 @@ class _OfflineSession:
             },
             "frontier": self.graph.frontier(self._known(), cefr=view.cefr)[:8],
             "days_since_last_lesson": view.days_away,
-            "due_reviews": 0,
+            "due_reviews": view.due_reviews,
             "open_hypotheses": [],
             "journal": [],
             "dossier": None,
@@ -213,7 +214,7 @@ def scenario_decider(llm: ChatLLM, budget: Budget) -> Callable[[Scenario], Await
     async def decide(scenario: Scenario) -> DayType | None:
         rows, accuracy = sent_steps(scenario)
         known = {*scenario.known_topics}
-        view = LearnerView(scenario.cefr, DAY, rows, accuracy, known, scenario.days_away)
+        view = LearnerView(scenario.cefr, DAY, rows, accuracy, known, scenario.days_away, scenario.due_reviews)
         plan = await decide_plan(llm, view, budget)
         return plan.day_type if plan is not None else None
 

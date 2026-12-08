@@ -50,7 +50,7 @@ from english_agent.models.mentor import (
     HypothesisStatus,
     JournalEntry,
 )
-from english_agent.models.plan import DayPlan, DayPlanRecord
+from english_agent.models.plan import PRACTICE_DAYS, DayPlan, DayPlanRecord
 from english_agent.models.practice import QuizQuestion, TranslationGrade
 from english_agent.models.profile import LearnerProfile
 from english_agent.models.run import RunReport
@@ -61,6 +61,7 @@ from english_agent.models.storage import (
     CardMemory,
     CardRecord,
     ClaimOutcome,
+    DeliveredDay,
     ErrorRecord,
     EvidenceKind,
     EvidenceRecord,
@@ -177,6 +178,8 @@ class LessonStore(Protocol):
     ) -> LessonRecord: ...
 
     async def sent_steps(self, learner_id: int, cefr: Cefr) -> list[SentStep]: ...
+
+    async def delivered_days(self, learner_id: int, before: date, *, limit: int = 14) -> list[DeliveredDay]: ...
 
     async def taught_step(self, learner_id: int, item_key: str) -> LessonRecord | None: ...
 
@@ -427,6 +430,8 @@ class ExamStore(Protocol):
     async def finish(self, exam_id: int, report: ExamReport, now: datetime) -> None: ...
 
     async def last_exam_on(self, learner_id: int) -> date | None: ...
+
+    async def examined_topics(self, learner_id: int) -> set[str]: ...
 
 
 @dataclass(frozen=True)
@@ -995,6 +1000,29 @@ class LessonRepo:
                 )
                 for row in rows
             ]
+
+    async def delivered_days(self, learner_id: int, before: date, *, limit: int = 14) -> list[DeliveredDay]:
+        """The latest `limit` days before `before` on which something went out, oldest first.
+
+        A sent step, or a day without one (reviews, an exam, a light day). A day that failed, was
+        closed unsent or only marks a pause is not one: a gap between two of these days is a pause.
+        """
+        practice_day = (LessonRow.status == "skipped") & LessonRow.topic_id.in_(sorted(PRACTICE_DAYS))
+        async with session_scope(self._sessions) as session:
+            rows = await session.execute(
+                select(LessonRow.lesson_date, LessonRow.status, LessonRow.topic_id)
+                .where(
+                    LessonRow.learner_id == learner_id,
+                    LessonRow.lesson_date < before,
+                    or_(LessonRow.status == "sent", practice_day),
+                )
+                .order_by(LessonRow.lesson_date.desc())
+                .limit(limit)
+            )
+            days = [
+                DeliveredDay(day=day, kind="step" if status == "sent" else topic_id) for day, status, topic_id in rows
+            ]
+        return days[::-1]
 
     async def taught_step(self, learner_id: int, item_key: str) -> LessonRecord | None:
         """The learner's own main-variant row that taught `item_key` (`<topic>:<slug>`); the review bank source."""
@@ -1913,6 +1941,14 @@ class ExamRepo:
             return await session.scalar(
                 select(func.max(ExamRow.plan_date)).where(ExamRow.learner_id == learner_id, ExamRow.kind == "exam")
             )
+
+    async def examined_topics(self, learner_id: int) -> set[str]:
+        """Every topic an exam of the learner covered, whatever its verdict."""
+        async with session_scope(self._sessions) as session:
+            blocks = await session.scalars(
+                select(ExamRow.topic_ids).where(ExamRow.learner_id == learner_id, ExamRow.kind == "exam")
+            )
+            return {topic for block in blocks for topic in block}
 
 
 class PlanRepo:

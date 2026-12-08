@@ -38,7 +38,7 @@ from english_agent.logs import bind
 from english_agent.mentor import run_mentor_session
 from english_agent.models.cefr import Cefr
 from english_agent.models.curriculum import load_curriculum
-from english_agent.pipeline import ensure_content, fallback_for_day, run_lesson_for_learner, write_ordered_content
+from english_agent.pipeline import ensure_content, next_course_step, run_lesson_for_learner, write_ordered_content
 from english_agent.practice import deliver_practice_to
 from english_agent.tracing import mark_learner
 
@@ -221,8 +221,8 @@ async def prewarm_content(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> int:
     now = datetime.now(UTC)
     wanted: set[tuple[str, Cefr]] = set()
     for learner in await runtime.stores.learners.list_active():
-        # The same decision the morning makes; a topic in progress already has its content.
-        plan = await fallback_for_day(runtime, learner, now.date(), now)
+        # The step the course sends next, whatever day comes before it; a topic in progress has its content.
+        plan = await next_course_step(runtime, learner, now.date(), now)
         step = plan.step if plan is not None else None
         if step is not None and step.content_id is None:
             wanted.add((step.topic_id, learner.cefr))

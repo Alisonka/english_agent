@@ -15,6 +15,7 @@ from conftest import topic_content_payload
 from english_agent import pipeline
 from english_agent.config import Settings
 from english_agent.content import content_key
+from english_agent.day_plan import REVIEW_DAY_DUE, REVIEW_DAY_QUIZ
 from english_agent.examiner import continue_exam
 from english_agent.jobs.planner import plan_tick
 from english_agent.models.content_order import ContentBrief
@@ -22,7 +23,7 @@ from english_agent.models.curriculum import load_curriculum
 from english_agent.models.lesson import Lesson
 from english_agent.models.plan import DayPlan, FallbackBranch, StepChoice
 from english_agent.models.run import RunReport
-from english_agent.models.storage import LearnerRecord
+from english_agent.models.storage import ItemDraft, LearnerRecord
 from english_agent.models.topic import TopicContent
 from english_agent.session_runner import TopicSession
 from english_agent.srs import GOOD
@@ -892,6 +893,112 @@ async def test_ordered_content_not_ready_by_morning_runs_the_fallback_branch(
     await run_tick(stores, msk(9, 0))
 
     assert generated == [] and sent == []  # a review day: no lesson, no content written in the morning
+
+
+# --- the rule days: back from a pause, piled-up reviews, the checkpoint exam ----------------
+
+
+async def _has_a_card(stores: Stores, learner: LearnerRecord, item_key: str, at: datetime) -> None:
+    """One right answer on the item: the learner has a card on it, due a day later."""
+    item = await fake_items(stores).get_by_key(item_key)
+    assert item is not None
+    await stores.cards.review(learner.id, item.id, GOOD, at, source="quiz", source_ref=f"quiz_answer:{item_key}")
+
+
+async def _day_type(stores: Stores, learner: LearnerRecord, day: date) -> str:
+    record = await stores.plans.get(learner.id, day)
+    assert record is not None and record.plan is not None and record.plan.source == "fallback"
+    return record.plan.day_type
+
+
+async def test_a_learner_back_from_a_pause_warms_up_before_the_course_goes_on(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram, sent: Sent
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    await run_tick(stores, msk(9, 0))  # step 1 of the first topic
+    await _has_a_card(stores, learner, f"{generated[0]}:singular", msk(10))
+    back = START + timedelta(days=10)
+
+    await run_tick(stores, msk(9, 0, back))
+
+    assert await _day_type(stores, learner, back) == "light_day"
+    texts = [message["text"] for message in sent]
+    assert texts[-2].startswith("С возвращением") and "Проверь себя" in texts[-1]  # the reason, then the quiz
+    assert telegram.of(SendPoll)
+    assert lessons.rows[(learner.id, back)].topic_id == "light_day"
+    assert len(await stores.lessons.sent_steps(learner.id, "A2")) == 1  # nothing new that day
+    # Content is still written ahead for the step that follows the light day.
+    runtime = pipeline.Runtime(tick_settings(), stores, fake_sender(telegram))
+    ahead = await pipeline.next_course_step(runtime, learner, back, msk(9, 0, back))
+    assert ahead is not None and ahead.step is not None and ahead.step.step_index == 2
+
+    await run_tick(stores, msk(9, 0, back + timedelta(days=1)))
+
+    # The light day ended the pause: the course goes on.
+    assert await _day_type(stores, learner, back + timedelta(days=1)) == "continue_topic"
+    steps = await stores.lessons.sent_steps(learner.id, "A2")
+    assert [(step.topic_id, step.step_index) for step in steps] == [(generated[0], 1), (generated[0], 2)]
+
+
+async def test_piled_up_reviews_take_a_day_and_then_the_course_moves(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram
+) -> None:
+    stores, learners, _ = fake_stores()
+    learner = started(learners)
+    await run_tick(stores, msk(9, 0))
+    await _has_a_card(stores, learner, f"{generated[0]}:singular", msk(10))
+    for number in range(REVIEW_DAY_DUE - 1):  # older items the learner owes a review on
+        draft = ItemDraft(
+            key=f"old_topic:item{number}",
+            topic_id="old_topic",
+            cefr="A2",
+            form="form",
+            function_ru="функция",
+            explanation_ru="объяснение",
+            sources=[{"title": "Source", "url": "https://englex.ru/old", "accessed_at": "2026-11-01"}],
+        )
+        item, _ = await stores.items.get_or_create(draft)
+        await stores.cards.review(learner.id, item.id, GOOD, msk(10), source="quiz", source_ref=f"old:{number}")
+    second, third = START + timedelta(days=1), START + timedelta(days=2)
+
+    await run_tick(stores, msk(12, 0, second))
+
+    record = await stores.plans.get(learner.id, second)
+    assert record is not None and record.plan is not None
+    assert (record.plan.day_type, record.plan.practice.quiz_size) == ("review_day", REVIEW_DAY_QUIZ)
+    assert telegram.of(SendPoll) and len(await stores.lessons.sent_steps(learner.id, "A2")) == 1
+
+    await run_tick(stores, msk(12, 0, third))
+
+    assert await _day_type(stores, learner, third) == "continue_topic"  # the debt is still there: never two in a row
+    assert len(await stores.lessons.sent_steps(learner.id, "A2")) == 2
+
+
+async def test_a_checkpoint_exam_comes_before_a_new_topic_once_a_block_has_settled(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    for offset in range(6):  # three topics of two steps each
+        await run_tick(stores, msk(9, 0, START + timedelta(days=offset)))
+    first, second, third = generated
+    exams = stores.exams
+    assert isinstance(exams, FakeExams) and exams.exams == {}  # no block was old enough on the way
+    checkpoint = START + timedelta(days=6)
+
+    await run_tick(stores, msk(9, 0, checkpoint))
+
+    assert await _day_type(stores, learner, checkpoint) == "exam"
+    [exam] = exams.exams.values()
+    assert exam.topic_ids == [first, second]  # the third was finished yesterday: too fresh to examine
+    assert lessons.rows[(learner.id, checkpoint)].topic_id == "exam" and len(telegram.of(SendPoll)) == 1
+    assert generated == [first, second, third]  # the new topic waits a day
+
+    await run_tick(stores, msk(9, 0, checkpoint + timedelta(days=1)))
+
+    assert await _day_type(stores, learner, checkpoint + timedelta(days=1)) == "new_topic"
+    assert len(generated) == 4 and len(exams.exams) == 1  # one exam a week at most
 
 
 # --- exams -------------------------------------------------------------------------

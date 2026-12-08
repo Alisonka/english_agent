@@ -13,13 +13,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, Field
 
-from english_agent.day_plan import fallback_plan
+from english_agent.day_plan import EXAM_BLOCK, DaySignals, exam_candidates, fallback_plan
 from english_agent.models.cefr import Cefr
 from english_agent.models.curriculum import load_curriculum
 from english_agent.models.plan import DayType
@@ -48,6 +48,10 @@ class Scenario(BaseModel):
     in_progress: StepInProgress | None = None
     known_topics: list[str] = Field(default_factory=list)  # credited or mastered beyond `done_topics`
     days_away: int = 0
+    due_reviews: int = 0
+    yesterday: DayType | None = None  # the type of the latest day, when it was not a step day
+    done_days_ago: int = 0  # how long ago the `done_topics` were finished
+    exam_block_ready: bool = False  # the finished topics have unseen questions and no exam covered them
     allowed: list[DayType] = Field(min_length=1)
     rules_clear: bool = False  # the deterministic policy is expected to pass it
 
@@ -74,13 +78,13 @@ def sent_steps(scenario: Scenario) -> tuple[list[SentStep], dict[str, ItemAccura
     accuracy: dict[str, ItemAccuracy] = {}
     lesson_id = 0
 
-    def sent(topic: str, index: int, count: int) -> SentStep:
+    def sent(topic: str, index: int, count: int, days_ago: int = 0) -> SentStep:
         nonlocal lesson_id
         lesson_id += 1
         return SentStep(
             lesson_id=lesson_id,
             topic_id=topic,
-            lesson_date=DAY,
+            lesson_date=DAY - timedelta(days=days_ago),
             step_index=index,
             step_count=count,
             step_slug=f"s{index}",
@@ -89,7 +93,7 @@ def sent_steps(scenario: Scenario) -> tuple[list[SentStep], dict[str, ItemAccura
         )
 
     for topic in scenario.done_topics:
-        rows.append(sent(topic, 1, 1))
+        rows.append(sent(topic, 1, 1, scenario.done_days_ago))
     current = scenario.in_progress
     if current is not None:
         for index in range(1, current.steps_sent + 1):
@@ -99,6 +103,18 @@ def sent_steps(scenario: Scenario) -> tuple[list[SentStep], dict[str, ItemAccura
             item_id=last.lesson_id, checks=current.last_checks, correct=current.last_correct, days=current.last_days
         )
     return rows, accuracy
+
+
+def signals(scenario: Scenario, rows: list[SentStep]) -> DaySignals:
+    """The scenario as the rule days see it: the latest day, the review debt, a block to examine."""
+    curriculum = load_curriculum(scenario.cefr)
+    block = exam_candidates(curriculum, topic_progress(rows), examined=(), day=DAY)[:EXAM_BLOCK]
+    return DaySignals(
+        last_day=DAY - timedelta(days=max(scenario.days_away, 1)) if rows else None,
+        last_day_type=scenario.yesterday or "step",
+        due_reviews=scenario.due_reviews,
+        exam_topic_ids=tuple(block) if scenario.exam_block_ready and len(block) == EXAM_BLOCK else (),
+    )
 
 
 async def fallback_decider(scenario: Scenario) -> DayType | None:
@@ -114,6 +130,7 @@ async def fallback_decider(scenario: Scenario) -> DayType | None:
         accuracy=accuracy,
         known=scenario.known_topics,
         now=datetime.combine(DAY, datetime.min.time(), UTC),
+        signals=signals(scenario, rows),
     )
     return plan.day_type if plan is not None else None
 
