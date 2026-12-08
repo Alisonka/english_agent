@@ -16,13 +16,14 @@ from english_agent import ops_mcp
 from english_agent.config import Settings
 from english_agent.items import core_item_from_lesson
 from english_agent.models.lesson import Lesson
-from english_agent.models.ops import DayView, FeedbackView, Overview
+from english_agent.models.ops import DayView, FeedbackView, Overview, ProductView
 from english_agent.models.plan import DayPlan
 from english_agent.models.run import RunReport
 from english_agent.models.schedule import local_today
 from english_agent.ops import NotFound, Ops
-from english_agent.srs import ReviewScheduler
+from english_agent.srs import GOOD, ReviewScheduler
 from english_agent.storage import (
+    CardRepo,
     EvidenceRepo,
     ItemRepo,
     KnowledgeRepo,
@@ -193,6 +194,41 @@ async def test_feedback_is_counted_by_word_by_step_and_by_topic_asked_about(sess
     assert (await make_ops(sessions).feedback(now + timedelta(days=2), days=1)).quizzes == {}  # a later window
 
 
+async def test_the_product_view_counts_what_learners_did_with_what_they_were_sent(
+    sessions: SessionFactory, lesson: Lesson
+) -> None:
+    learner_id, today, now = await a_day(sessions, lesson)
+    ops = make_ops(sessions)
+
+    view = await ops.product(now + timedelta(minutes=1), days=7)
+
+    assert view.steps_sent == 1
+    assert view.quizzes == {"sent": 1, "answered": 1, "finished": 1}
+    assert view.translations == {"sent": 0, "answered": 0, "graded": 0}
+    assert view.day_types == {"review_day": 1}
+    assert view.due_reviews == {"answered": 0, "right": 0}  # two first meetings with the item: no review was due
+    assert view.grading == {"sentences": 0, "disputes": 0, "overturned": 0}
+    assert view.retention == {"D7": {"started": 0, "stayed": 0}, "D30": {"started": 0, "stayed": 0}}
+
+    # Eight days on: the card came due and was answered right, and the learner is past their first week.
+    item = await ItemRepo(sessions).get_by_key("there_is_are:core")
+    assert item is not None
+    later = now + timedelta(days=8)
+    await CardRepo(sessions, SCHEDULER).review(learner_id, item.id, GOOD, later, source="quiz", source_ref="quiz:later")
+    await EvidenceRepo(sessions).record(
+        learner_id, "quiz_answer", source_ref="quiz_answer:later", topic_id=None, payload={"is_correct": True}, at=later
+    )
+    await LearnerRepo(sessions).get_or_create("43", "A2")
+    await LearnerRepo(sessions).start_course("43", today + timedelta(days=8))
+
+    week_later = await ops.product(later + timedelta(minutes=1), days=7)
+
+    assert week_later.due_reviews == {"answered": 1, "right": 1}
+    assert week_later.retention["D7"] == {"started": 1, "stayed": 1}  # the newcomer is not a week in yet
+    assert week_later.retention["D30"] == {"started": 0, "stayed": 0}
+    assert (week_later.steps_sent, week_later.quizzes["sent"]) == (0, 0)  # the first day is outside the window
+
+
 async def test_the_views_connection_cannot_write(database_url: str) -> None:
     engine = make_engine(Settings(_env_file=None, database_url=database_url), read_only=True)
     try:
@@ -238,6 +274,19 @@ class StubOps:
         self.asked.append(("feedback", days))
         return FeedbackView(since=date(2026, 11, 1), quizzes={"hard": 1}, steps=[], asked_about={})
 
+    async def product(self, now: datetime, days: int) -> ProductView:
+        self.asked.append(("product", days))
+        return ProductView(
+            since=date(2026, 11, 1),
+            steps_sent=3,
+            quizzes={},
+            translations={},
+            day_types={},
+            due_reviews={},
+            grading={},
+            retention={},
+        )
+
 
 async def test_the_mcp_server_serves_the_views_as_read_only_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     stub = StubOps()
@@ -250,7 +299,7 @@ async def test_the_mcp_server_serves_the_views_as_read_only_tools(monkeypatch: p
     monkeypatch.setattr(ops_mcp, "get_settings", lambda: Settings(_env_file=None, database_url="postgresql://x/y"))
     async with Client(ops_mcp.mcp, raise_exceptions=True) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        assert set(tools) == {"overview", "learner", "learner_day", "content_runs", "feedback"}
+        assert set(tools) == {"overview", "learner", "learner_day", "content_runs", "feedback", "product"}
         assert "ctx" not in tools["learner_day"].input_schema["properties"]  # the model names a learner and a day
 
         seen = await client.call_tool("overview", {})
@@ -261,9 +310,11 @@ async def test_the_mcp_server_serves_the_views_as_read_only_tools(monkeypatch: p
         await client.call_tool("content_runs", {"limit": 1000})
         said = await client.call_tool("feedback", {"days": 1000})
         assert said.structured_content is not None and said.structured_content["quizzes"] == {"hard": 1}
+        doing = await client.call_tool("product", {})
+        assert doing.structured_content is not None and doing.structured_content["steps_sent"] == 3
 
     # The day is parsed, the limits are capped.
-    assert stub.asked == [(7, date(2026, 11, 3)), ("failed", 100), ("feedback", 365)]
+    assert stub.asked == [(7, date(2026, 11, 3)), ("failed", 100), ("feedback", 365), ("product", 30)]
 
     async with Client(ops_mcp.mcp) as client:  # what the assistant is told when it asks for what is not there
         missing = await client.call_tool("learner", {"learner_id": 999})
