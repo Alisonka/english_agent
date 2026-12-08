@@ -304,7 +304,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `CRITIC_MAX_REVISIONS` | no | `1` | Rewrites the Critic may ask for per step before the run fails |
 | `MENTOR_MODE` | no | `off` | `off`: the deterministic policy plans every day; `shadow`: the Mentor plans too and its plan is stored beside the executed one; `live`: its plan runs |
 | `MENTOR_MODEL` / `MENTOR_EFFORT` | no | `claude-opus-5-5` / `high` | Model of the Mentor and its `output_config.effort` |
-| `MENTOR_TRIGGERS` | no | `events` | `events`: a Mentor session only for a repeated failure, a suspected gap, a return or an open hypothesis; `always`: every day with new evidence |
+| `MENTOR_TRIGGERS` | no | `events` | `events`: a Mentor session only for a repeated failure, a suspected gap, a return, an open hypothesis or a quiz the learner called too hard; `always`: every day with new evidence |
 | `MENTOR_EVENING_TIME` | no | `21:00` | Local time the evening planning starts (within the next 10 minutes) |
 | `MENTOR_MAX_STEPS` / `MENTOR_MAX_SUBAGENTS` / `MENTOR_MAX_CALLS` | no | `12` / `3` / `30` | Limits of one Mentor session: orchestrator steps, subagent calls, model calls (subagents included) |
 | `MENTOR_MAX_COST_USD` / `MENTOR_TIMEOUT_SECONDS` | no | `0.5` / `300` | Cost and time one Mentor session may spend before the policy plans the day instead |
