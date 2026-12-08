@@ -34,7 +34,8 @@ from english_agent.models.schedule import LearnerSchedule, local_now, local_toda
 from english_agent.models.storage import MAX_INTEREST_LENGTH, MAX_INTERESTS, LearnerGoal, LearnerRecord
 from english_agent.placement import start_placement
 from english_agent.planning import lesson_still_comes_today
-from english_agent.telegram.render import render_quiz_summary
+from english_agent.progress import learner_progress
+from english_agent.telegram.render import render_progress, render_quiz_summary
 from english_agent.telegram.sender import TelegramError
 
 log = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ HELP = (
     "• /timezone Europe/Moscow — твой часовой пояс\n"
     "• /ask вопрос — спросить про пройденное\n"
     "• /why — почему сегодня именно это\n"
+    "• /progress — твой прогресс\n"
     "• /goal — зачем ты учишь английский\n"
     "• /interests футбол, IT — темы для упражнений\n"
     "• /pause и /resume — приостановить и продолжить уроки\n"
@@ -103,6 +105,7 @@ COMMANDS: list[tuple[str, str]] = [
     ("timezone", "Часовой пояс"),
     ("ask", "Задать вопрос по материалу"),
     ("why", "Почему сегодня именно это"),
+    ("progress", "Мой прогресс"),
     ("goal", "Зачем учишь английский"),
     ("interests", "Темы для упражнений"),
     ("pause", "Приостановить уроки"),
@@ -196,6 +199,14 @@ async def why(message: Message, deps: BotDeps) -> None:
     record = await deps.stores.plans.get(learner.id, local_today(learner.timezone, datetime.now(UTC)))
     reason = record.plan.explanation_ru if record is not None and record.plan is not None else ""
     await deps.sender.send_text(chat_id, html.escape(reason, quote=False) if reason else NO_PLAN_YET)
+
+
+async def progress(message: Message, deps: BotDeps) -> None:
+    """Where the learner stands: the course, the week, the review queue. Counted, no model call."""
+    chat_id = str(message.chat.id)
+    learner = await _learner(deps, chat_id)
+    report = await learner_progress(deps.stores, learner, datetime.now(UTC))
+    await deps.sender.send_text(chat_id, render_progress(report))
 
 
 async def goal(message: Message, deps: BotDeps) -> None:
@@ -410,6 +421,7 @@ def build_router() -> Router:
     router.message.register(placement, Command("placement"))
     router.message.register(ask, Command("ask"))
     router.message.register(why, Command("why"))
+    router.message.register(progress, Command("progress"))
     router.message.register(goal, Command("goal"))
     router.message.register(set_interests, Command("interests"))
     router.message.register(pause, Command("pause", "resume"))

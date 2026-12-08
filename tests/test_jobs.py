@@ -62,7 +62,7 @@ def test_every_job_is_on_the_stream_of_its_kind_of_waiting() -> None:
         "continue_exam",
     }
     # Thousands of sends share a minute: they must not delay the above, nor wait for a content run.
-    assert on(DELIVERY_QUEUE) == {"deliver_lesson", "deliver_practice"}
+    assert on(DELIVERY_QUEUE) == {"deliver_lesson", "deliver_practice", "weekly_digest"}
     assert on(BATCH_QUEUE) == set(streams) - on(INTERACTIVE_QUEUE) - on(DELIVERY_QUEUE)  # none without a stream
 
 
@@ -226,6 +226,18 @@ async def test_the_tick_gives_up_abandoned_gradings_and_closes_past_days(monkeyp
     assert practice.translation_answers[answer_id].status == "failed"
     assert any("Не получилось проверить" in text for text in telegram.texts)
     assert all(name != "grade_translation" for name, *_ in enqueued)
+
+
+async def test_the_plan_has_the_digest_of_a_sunday_evening() -> None:
+    stores, learners, _ = fake_stores()
+    learner = learners.started("42", DAY)
+    sunday = DAY + timedelta(days=2)
+    evening = datetime.combine(sunday, time(20, 5), tzinfo=MSK)
+
+    assert sunday.weekday() == 6 and (await plan_tick(runtime(stores), at(20, 5))).digests == []  # a Friday
+    assert (await plan_tick(runtime(stores), evening)).digests == [(learner.id, sunday)]
+    assert await stores.learners.claim_digest(learner.id, sunday)
+    assert (await plan_tick(runtime(stores), evening)).digests == []  # claimed: the tick does not offer it again
 
 
 async def test_plan_enqueues_the_mentor_in_the_evening_window_when_it_is_on() -> None:

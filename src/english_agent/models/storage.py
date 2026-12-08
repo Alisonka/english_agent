@@ -55,6 +55,7 @@ class LearnerRecord(BaseModel):
     deactivated_reason: str | None = None  # "blocked" | "course_finished"
     goal: LearnerGoal | None = None  # None until the learner picks one
     interests: list[str] = Field(default_factory=list, max_length=MAX_INTERESTS)
+    digest_sent_on: date | None = None  # the Sunday whose weekly digest was claimed
 
     @property
     def schedule(self) -> LearnerSchedule:
@@ -403,6 +404,14 @@ class SilentDay(BaseModel):
     lesson_id: int
     day: date
     topic_id: str | None  # None for a day without a step
+
+
+class DayAnswers(BaseModel):
+    """One local day of a learner's graded answers (`EvidenceStore.daily_answers`)."""
+
+    day: date
+    answers: int
+    correct: int
 
 
 class DeliveredDay(BaseModel):

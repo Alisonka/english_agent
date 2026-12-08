@@ -10,7 +10,7 @@ import pytest
 
 from english_agent.config import Settings
 from english_agent.models.storage import LearnerRecord, LessonState, LessonStatus, PracticeKind
-from english_agent.planning import lesson_due, lesson_still_comes_today, practice_due, retry_backoff
+from english_agent.planning import digest_due, lesson_due, lesson_still_comes_today, practice_due, retry_backoff
 
 START = date(2026, 11, 1)
 MSK = ZoneInfo("Europe/Moscow")
@@ -142,3 +142,20 @@ def test_no_practice_after_the_cutoff_nor_without_a_sent_lesson() -> None:
     assert not practice_due(learner(), sent(at(21, 0)), set(), at(22, 0), settings())
     assert not practice_due(learner(), state("sending", claimed_at=at(9)), set(), at(12), settings())
     assert not practice_due(learner(), None, set(), at(12), settings())
+
+
+def test_the_weekly_digest_is_due_on_sunday_evening_once() -> None:
+    sunday = date(2026, 11, 8)
+    assert sunday.weekday() == 6
+    assert digest_due(learner(), at(19, 59, sunday)) is None
+    assert digest_due(learner(), at(20, 0, sunday)) == sunday
+    assert digest_due(learner(), at(21, 59, sunday)) == sunday  # a restart inside the window still sends it
+    assert digest_due(learner(), at(22, 0, sunday)) is None
+    assert digest_due(learner(), at(20, 30, sunday - timedelta(days=1))) is None  # a Saturday
+    assert digest_due(learner(digest_sent_on=sunday), at(20, 30, sunday)) is None  # claimed already
+    assert digest_due(learner(digest_sent_on=sunday - timedelta(days=7)), at(20, 30, sunday)) == sunday
+    assert digest_due(learner(paused_at=datetime(2026, 11, 1, tzinfo=UTC)), at(20, 30, sunday)) is None
+    # The learner's own Sunday: 20:30 on Sunday in Vladivostok is 13:30 in Moscow.
+    far_east = learner(timezone="Asia/Vladivostok")
+    assert digest_due(far_east, at(13, 30, sunday)) == sunday
+    assert digest_due(far_east, at(20, 30, sunday)) is None  # already Monday there

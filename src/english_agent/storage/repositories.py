@@ -61,6 +61,7 @@ from english_agent.models.storage import (
     CardMemory,
     CardRecord,
     ClaimOutcome,
+    DayAnswers,
     DeliveredDay,
     ErrorRecord,
     EvidenceKind,
@@ -153,6 +154,8 @@ class LearnerStore(Protocol):
     async def set_goal(self, telegram_chat_id: str, goal: LearnerGoal) -> LearnerRecord | None: ...
 
     async def set_interests(self, telegram_chat_id: str, interests: list[str]) -> LearnerRecord | None: ...
+
+    async def claim_digest(self, learner_id: int, sunday: date) -> bool: ...
 
 
 class LessonStore(Protocol):
@@ -365,6 +368,8 @@ class EvidenceStore(Protocol):
     async def count_since(self, learner_id: int, kind: EvidenceKind, since: datetime) -> int: ...
 
     async def of_kind(self, learner_id: int, kind: EvidenceKind, since: datetime) -> list[EvidenceRecord]: ...
+
+    async def daily_answers(self, learner_id: int, timezone: str, since: datetime) -> list[DayAnswers]: ...
 
     async def question_keys(self, learner_id: int) -> set[str]: ...
 
@@ -916,6 +921,20 @@ class LearnerRepo:
     async def set_interests(self, telegram_chat_id: str, interests: list[str]) -> LearnerRecord | None:
         """Replace the learner's interests (already parsed: see `bot.handlers.parse_interests`)."""
         return await self._change(telegram_chat_id, interests=interests)
+
+    async def claim_digest(self, learner_id: int, sunday: date) -> bool:
+        """Take the week's digest for sending; False when it was claimed already (a job delivered twice)."""
+        statement = (
+            update(LearnerRow)
+            .where(
+                LearnerRow.id == learner_id,
+                or_(LearnerRow.digest_sent_on.is_(None), LearnerRow.digest_sent_on < sunday),
+            )
+            .values(digest_sent_on=sunday)
+            .returning(LearnerRow.id)
+        )
+        async with session_scope(self._sessions) as session:
+            return await session.scalar(statement) is not None
 
 
 class LessonRepo:
@@ -1699,6 +1718,35 @@ class EvidenceRepo:
                 .order_by(EvidenceRow.occurred_at, EvidenceRow.id)
             )
             return [EvidenceRecord.model_validate(row) for row in rows]
+
+    async def daily_answers(self, learner_id: int, timezone: str, since: datetime) -> list[DayAnswers]:
+        """Per day of the learner's own calendar from `since` on: graded answers and the right ones.
+
+        Overturned answers and left-out translation sentences are not counted; days without an
+        answer are not listed.
+        """
+        day = func.date(func.timezone(timezone, EvidenceRow.occurred_at))
+        right = or_(
+            EvidenceRow.payload["is_correct"].as_boolean().is_(True),
+            EvidenceRow.payload["verdict"].as_string() == "correct",
+        )
+        statement = (
+            select(day, func.count(), func.count().filter(right))
+            .where(
+                EvidenceRow.learner_id == learner_id,
+                EvidenceRow.kind.in_(GRADED_KINDS),
+                EvidenceRow.cancelled_at.is_(None),
+                EvidenceRow.occurred_at >= since,
+                func.coalesce(EvidenceRow.payload["verdict"].as_string(), "") != "missing",
+            )
+            .group_by(day)
+            .order_by(day)
+        )
+        async with session_scope(self._sessions) as session:
+            return [
+                DayAnswers(day=on, answers=answers, correct=correct)
+                for on, answers, correct in await session.execute(statement)
+            ]
 
     async def count_since(self, learner_id: int, kind: EvidenceKind, since: datetime) -> int:
         async with session_scope(self._sessions) as session:

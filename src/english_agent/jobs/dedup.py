@@ -88,6 +88,10 @@ def arbiter_key(answer_id: int) -> str:
     return f"arbiter:{answer_id}"
 
 
+def digest_key(learner_id: int, day: date) -> str:
+    return f"digest:{learner_id}:{day.isoformat()}"
+
+
 def mentor_key(learner_id: int, day: date) -> str:
     return f"mentor:{learner_id}:{day.isoformat()}"
 

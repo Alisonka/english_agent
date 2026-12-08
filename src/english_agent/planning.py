@@ -8,13 +8,16 @@ are tested across time zones and failure states without a database.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 from english_agent.config import Settings
 from english_agent.models.schedule import in_daily_window, local_now
 from english_agent.models.storage import LearnerRecord, LessonState, PracticeKind
 
 MAX_RETRY_BACKOFF_MINUTES = 60
+SUNDAY = 6
+DIGEST_TIME = time(20, 0)  # the weekly digest goes out on Sunday evening, the learner's own time
+DIGEST_HOURS = 2  # and is not sent later than this: a restart inside the window still sends it
 
 
 def retry_backoff(attempts: int) -> timedelta:
@@ -64,6 +67,21 @@ def lesson_still_comes_today(
     local = local_now(learner.timezone, now)
     start = learner.lesson_send_time.hour * 60 + learner.lesson_send_time.minute
     return local.hour * 60 + local.minute < min(start + settings.lesson_catch_up_hours * 60, 24 * 60)
+
+
+def digest_due(learner: LearnerRecord, now: datetime) -> date | None:
+    """The Sunday whose weekly digest is due for the learner at `now`, or None.
+
+    Once a week: `digest_sent_on` is the claim the job takes before it sends.
+    """
+    if not learner.receives_lessons:
+        return None
+    local = local_now(learner.timezone, now)
+    if local.weekday() != SUNDAY or not in_daily_window(local, DIGEST_TIME, DIGEST_HOURS):
+        return None
+    if learner.digest_sent_on is not None and learner.digest_sent_on >= local.date():
+        return None
+    return local.date()
 
 
 def practice_due(

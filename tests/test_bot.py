@@ -527,6 +527,18 @@ async def test_why_answers_with_the_reason_of_todays_plan() -> None:
     assert bot.telegram.texts[-1] == "Накопились повторения: сегодня без новой темы &lt;совсем&gt;."
 
 
+async def test_progress_answers_from_the_tables_and_a_new_learner_hears_there_is_none_yet() -> None:
+    bot = Harness()
+    await bot.text("/progress")
+    assert bot.telegram.texts == ["Пока нечего показать: прогресс появится после первого урока и квиза."]
+
+    stores, _ = await practice_stores()
+    studied = Harness(stores)
+    await studied.vote("p0", 1)
+    await studied.text("/progress")
+    assert studied.telegram.texts[-1].startswith("📊 <b>Твой прогресс</b> · уровень A2")
+
+
 async def test_ask_needs_a_question_and_hands_it_to_the_interlocutor() -> None:
     bot = Harness()
     await bot.text("/ask")
