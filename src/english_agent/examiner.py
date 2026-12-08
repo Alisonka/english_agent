@@ -89,7 +89,16 @@ async def unseen_counts(stores: Stores, learner: LearnerRecord, topic_ids: list[
 async def start_exam(
     stores: Stores, sender: Sender, learner: LearnerRecord, topic_ids: list[str], day: date
 ) -> ExamRecord | None:
-    """Prepare and open the day's exam with its first question; None when it was started already."""
+    """Prepare and open the day's exam with its first question; None when it was started already.
+
+    Started already and still without a question in the chat (the send that opened it failed):
+    the question goes out now, so a retried day never leaves an exam nobody can answer.
+    """
+    started = await stores.exams.of_day(learner.id, day)
+    if started is not None:
+        if started.state == "running":
+            await continue_exam(stores, sender, started.id, None)
+        return None
     pool = await exam_pool(stores, learner, topic_ids)
     if not pool:
         log.warning("exam for learner %s: no unseen questions on %s", learner.id, topic_ids)
@@ -98,7 +107,7 @@ async def start_exam(
     exam = await stores.exams.create(
         learner.id, day, topic_ids, ability.overall if ability is not None else start_ability(learner.cefr), pool
     )
-    if exam is None:
+    if exam is None:  # another worker started it between the two reads
         return None
     titles = all_topics()
     names = ", ".join(titles[t].title_ru for t in topic_ids if t in titles)

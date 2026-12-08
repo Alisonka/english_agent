@@ -442,6 +442,8 @@ class ExamStore(Protocol):
 
     async def last_exam_on(self, learner_id: int) -> date | None: ...
 
+    async def of_day(self, learner_id: int, day: date) -> ExamRecord | None: ...
+
     async def examined_topics(self, learner_id: int) -> set[str]: ...
 
 
@@ -2031,6 +2033,16 @@ class ExamRepo:
             return await session.scalar(
                 select(func.max(ExamRow.plan_date)).where(ExamRow.learner_id == learner_id, ExamRow.kind == "exam")
             )
+
+    async def of_day(self, learner_id: int, day: date) -> ExamRecord | None:
+        """The learner's exam of `day` (not a placement test), if one was started."""
+        async with session_scope(self._sessions) as session:
+            row = await session.scalar(
+                select(ExamRow).where(
+                    ExamRow.learner_id == learner_id, ExamRow.plan_date == day, ExamRow.kind == "exam"
+                )
+            )
+            return None if row is None else ExamRecord.model_validate(row)
 
     async def examined_topics(self, learner_id: int) -> set[str]:
         """Every topic an exam of the learner covered, whatever its verdict."""

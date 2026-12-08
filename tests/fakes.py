@@ -1118,6 +1118,10 @@ class FakeExams:
         days = [e.plan_date for e in self.exams.values() if e.learner_id == learner_id and e.kind == "exam"]
         return max(days) if days else None
 
+    async def of_day(self, learner_id: int, day: date) -> ExamRecord | None:
+        mine = (e for e in self.exams.values() if e.learner_id == learner_id and e.kind == "exam")
+        return next((e for e in mine if e.plan_date == day), None)
+
     async def examined_topics(self, learner_id: int) -> set[str]:
         exams = [e for e in self.exams.values() if e.learner_id == learner_id and e.kind == "exam"]
         return {topic for exam in exams for topic in exam.topic_ids}

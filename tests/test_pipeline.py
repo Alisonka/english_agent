@@ -1089,3 +1089,61 @@ async def test_an_exam_day_runs_adaptively_scores_by_code_and_confirms_mastered_
     assert isinstance(knowledge, FakeKnowledge) and knowledge.marks[learner.id] == {topic: "confirmed"}
     keys = [a.question_key for a in finished.answers]
     assert len(keys) == len(set(keys)) >= 2  # adaptive, never the same question twice
+
+
+async def _an_exam_planned_for_tomorrow(run_tick: Tick, generated: list[str]) -> tuple[Stores, LearnerRecord, date]:
+    """A learner one step into the course whose next day is an exam on that step's topic."""
+    stores, learners, _ = fake_stores()
+    learner = started(learners)
+    await run_tick(stores, msk(9, 0))
+    tomorrow = START + timedelta(days=1)
+    exam_day = DayPlan(
+        learner_id=learner.id,
+        plan_date=tomorrow,
+        day_type="exam",
+        exam_topic_ids=[generated[0]],
+        source="agent",
+        created_at=msk(8),
+    )
+    await stores.plans.commit(exam_day, now=msk(8))
+    return stores, learner, tomorrow
+
+
+async def test_an_exam_whose_opening_send_failed_is_opened_again_on_the_next_tick(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram
+) -> None:
+    stores, learner, tomorrow = await _an_exam_planned_for_tomorrow(run_tick, generated)
+    outage = {"left": 1}
+
+    def the_opening_fails_once(method: Any) -> tuple[int, dict[str, Any]] | None:
+        if isinstance(method, SendMessage) and "экзамен" in method.text and outage["left"]:
+            outage["left"] -= 1
+            return 500, {"error_code": 500, "description": "Internal Server Error"}
+        return None
+
+    telegram.fail = the_opening_fails_once
+
+    assert await run_tick(stores, msk(9, 0, tomorrow)) == 0  # the day stays open: nothing was closed on a failure
+    assert (await stores.lessons.states([(learner.id, tomorrow)])) == {} and telegram.of(SendPoll) == []
+
+    assert await run_tick(stores, msk(9, 1, tomorrow)) == 1
+
+    exams = stores.exams
+    assert isinstance(exams, FakeExams) and len(exams.exams) == 1  # the same exam, now with its first question out
+    assert len(telegram.of(SendPoll)) == 1 and len(exams.polls) == 1
+    [state] = (await stores.lessons.states([(learner.id, tomorrow)])).values()
+    assert state.status == "skipped"
+    assert await run_tick(stores, msk(9, 2, tomorrow)) == 0  # the day is closed: no second question
+
+
+async def test_an_exam_day_for_a_chat_that_blocked_the_bot_deactivates_it(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram
+) -> None:
+    stores, learner, tomorrow = await _an_exam_planned_for_tomorrow(run_tick, generated)
+    telegram.fail = blocked_by("42")
+
+    assert await run_tick(stores, msk(9, 0, tomorrow)) == 0
+
+    after = await stores.learners.get_by_id(learner.id)
+    assert after is not None and (after.is_active, after.deactivated_reason) == (False, "blocked")
+    assert await run_tick(stores, msk(9, 1, tomorrow)) == 0  # and is not tried again every minute
