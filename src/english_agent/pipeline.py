@@ -225,11 +225,7 @@ async def run_lesson_for_learner(
             span.set_attribute("plan.source", plan.source)
             span.set_attribute("plan.day_type", plan.day_type)
             if plan.day_type == "exam":
-                if send:
-                    exam = await start_exam(stores, sender, learner, plan.exam_topic_ids, today)
-                    started = exam is not None or await stores.exams.last_exam_on(learner.id) == today
-                    await _practice_day(runtime, learner, level, curriculum, plan, today, now, quiz=not started)
-                return OK
+                return await _exam_day(runtime, learner, level, curriculum, plan, today, now) if send else OK
             choice, brief = await _executable_step(runtime, level, curriculum, plan)
             if choice is None:
                 log.info("the plan for %s sends no step (%s)", today.isoformat(), plan.day_type)
@@ -391,6 +387,35 @@ async def _review_instead(runtime: Runtime, learner: LearnerRecord, record: Less
         # Cut short after its quiz was claimed, part of it may be in the chat: no "lesson failed" on top.
         return await runtime.stores.practice.delivery(record.id, "quiz") is not None
     return asked > 0
+
+
+async def _exam_day(
+    runtime: Runtime,
+    learner: LearnerRecord,
+    level: Cefr,
+    curriculum: Curriculum,
+    plan: DayPlan,
+    today: date,
+    now: datetime,
+) -> int:
+    """Open the day's exam and close the day; with nothing unseen to ask, the day is a review quiz.
+
+    The day's row is written only once the exam's first question is out: a send that failed leaves
+    the day open, and the next tick opens the exam again (`start_exam` picks up where it stopped).
+    """
+    stores = runtime.stores
+    try:
+        exam = await start_exam(stores, runtime.sender, learner, plan.exam_topic_ids, today)
+    except TelegramForbiddenError as error:
+        log.info("chat blocked the bot, deactivating: %s", error)
+        await stores.learners.deactivate(learner.telegram_chat_id, "blocked")
+        return FAILED
+    except TelegramError as error:
+        log.error("telegram error at the start of the exam: %s", error)
+        return FAILED
+    started = exam is not None or await stores.exams.last_exam_on(learner.id) == today
+    await _practice_day(runtime, learner, level, curriculum, plan, today, now, quiz=not started)
+    return OK
 
 
 def _says_why(plan: DayPlan) -> bool:

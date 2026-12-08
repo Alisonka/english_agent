@@ -1110,4 +1110,7 @@ async def test_an_exam_answer_is_evidence_and_moves_the_ability(sessions: Sessio
     # A placement test examines nothing: its topics stay open to a checkpoint exam.
     await exams.create(learner.id, DAY, ["have_got"], 0.0, pool, kind="placement")
     assert await exams.examined_topics(learner.id) == {"there_is_are"}
+    of_day = await exams.of_day(learner.id, DAY)
+    assert of_day is not None and (of_day.id, of_day.kind) == (exam.id, "exam")
+    assert await exams.of_day(learner.id, DAY + timedelta(days=1)) is None
     assert await exams.examined_topics(learner.id + 1) == set()
