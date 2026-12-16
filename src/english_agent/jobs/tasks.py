@@ -207,7 +207,7 @@ async def arbitrate_dispute(answer_id: int, deps: WorkerDeps = TaskiqDepends(wor
 @broker.task(task_name="answer_tutor_question", queue_name=INTERACTIVE_QUEUE)
 async def answer_tutor_question(learner_id: int, text: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> None:
     runtime = deps.runtime
-    tutor = make_tutor(runtime.settings, runtime.stores, runtime.sender, runtime.client)
+    tutor = make_tutor(runtime.settings, runtime.stores, runtime.sender, runtime.client, runtime.graphs)
     if tutor is not None:
         mark_learner(learner_id)
         with bind(learner_id=learner_id):
