@@ -35,6 +35,7 @@ from english_agent.metrics import serve_metrics
 from english_agent.paths import available_cefr_levels
 from english_agent.srs import make_scheduler
 from english_agent.storage.db import make_engine, make_session_factory
+from english_agent.storage.graphs import open_graph_storage
 from english_agent.storage.repositories import sql_stores
 from english_agent.telegram.sender import Sender, make_bot
 from english_agent.telegram.throttle import RedisRateLimiter
@@ -79,6 +80,7 @@ async def serve(settings: Settings) -> int:
         engine = make_engine(settings)
         stack.push_async_callback(engine.dispose)
         instrument_engine(engine)
+        graphs = await stack.enter_async_context(open_graph_storage(settings))
         serve_metrics(settings.metrics_port)
         redis = Redis.from_url(settings.redis_url.get_secret_value(), decode_responses=True)
         stack.push_async_callback(redis.aclose)
@@ -94,7 +96,7 @@ async def serve(settings: Settings) -> int:
         await broker.startup()
         stack.push_async_callback(broker.shutdown)
         jobs = TaskiqJobs(RedisDeduper(redis))
-        dispatcher = build_dispatcher(BotDeps(settings, stores, sender, jobs, available_cefr_levels()))
+        dispatcher = build_dispatcher(BotDeps(settings, stores, sender, jobs, available_cefr_levels(), graphs))
         heartbeat = asyncio.create_task(beat(), name="heartbeat")
         stack.callback(heartbeat.cancel)
         alerter = Alerter(sender, settings.admin_chat_id)

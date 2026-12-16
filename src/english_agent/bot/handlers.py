@@ -383,7 +383,10 @@ async def confirm_forget(callback: CallbackQuery, deps: BotDeps) -> None:
     """The answer to /forget's question: delete the learner with everything recorded about them, or nothing."""
     message = callback.message
     chat_id = str(message.chat.id if message is not None else callback.from_user.id)
-    if (callback.data or "").removeprefix(FORGET_PREFIX) != "yes":
+    confirmed = (callback.data or "").removeprefix(FORGET_PREFIX) == "yes"
+    if confirmed and deps.graphs is not None and (learner := await deps.stores.learners.get(chat_id)) is not None:
+        await deps.graphs.erase_learner(learner.id)  # first: once the row is gone, nothing names these threads
+    if not confirmed:
         outcome = FORGET_CANCELLED
     elif await deps.stores.learners.erase(chat_id):
         LEARNERS_ERASED.inc()

@@ -33,6 +33,12 @@ class GraphStorage:
 
     saver: BaseCheckpointSaver[Any]
 
+    async def erase_learner(self, learner_id: int) -> None:
+        """Delete every thread of the learner (`learner_thread`): the tables' cascades do not reach them."""
+        tagged = self.saver.alist(None, filter={"learner_id": learner_id})
+        for thread_id in {checkpoint.config["configurable"]["thread_id"] async for checkpoint in tagged}:
+            await self.saver.adelete_thread(thread_id)
+
 
 def learner_thread(name: str, learner_id: int) -> RunnableConfig:
     """The config of a thread that belongs to one learner: tagged with them, so it can be found and erased."""

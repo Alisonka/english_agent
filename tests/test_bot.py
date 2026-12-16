@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText, SendMessage
+from langgraph.checkpoint.memory import InMemorySaver
 
 from conftest import lesson_payload
 from english_agent.bot import handlers
@@ -40,6 +41,7 @@ from english_agent.models.storage import LearnerRecord
 from english_agent.paths import available_cefr_levels
 from english_agent.pipeline import resolve_cefr
 from english_agent.storage import Stores
+from english_agent.storage.graphs import GraphStorage
 from english_agent.telegram.sender import Sender
 from fakes import FakeEvidence, FakeLearners, FakePractice, FakeProfiles, fake_practice, fake_profiles, fake_stores
 from samples import QUIZ
@@ -100,14 +102,21 @@ class InlineJobs:
 
 
 class Harness:
-    def __init__(self, stores: Stores | None = None, *, available: list[str] | None = None, grade: Grader = good_grade):
+    def __init__(
+        self,
+        stores: Stores | None = None,
+        *,
+        available: list[str] | None = None,
+        grade: Grader = good_grade,
+        graphs: GraphStorage | None = None,
+    ) -> None:
         self.stores = stores or fake_stores()[0]
         self.telegram = FakeTelegram()
         self.bot = fake_bot(self.telegram)
         sender = Sender(self.bot)
         self.jobs = InlineJobs(self.stores, sender, grade)
         settings = Settings(_env_file=None, telegram_bot_token="123:TOKEN", timezone="Europe/Moscow")
-        deps = BotDeps(settings, self.stores, sender, self.jobs, available or ["A2", "B1"])
+        deps = BotDeps(settings, self.stores, sender, self.jobs, available or ["A2", "B1"], graphs)
         self.dispatcher = build_dispatcher(deps)
         self._update_id = 0
 
@@ -321,6 +330,24 @@ async def test_forget_asks_first_and_deletes_only_on_yes() -> None:
 
     await bot.tap("forget:yes")  # the button of an old copy of the question
     assert bot.telegram.texts[-1] == NOTHING_TO_FORGET
+
+
+async def test_forget_erases_what_the_graphs_saved_before_the_learner() -> None:
+    erased: list[tuple[int, bool]] = []
+
+    class Graphs(GraphStorage):
+        async def erase_learner(self, learner_id: int) -> None:
+            erased.append((learner_id, "42" in bot.learners.by_chat))
+
+    bot = Harness(graphs=Graphs(InMemorySaver()))
+    await bot.text("/start")
+    learner = bot.learners.by_chat["42"]
+
+    await bot.tap("forget:no")
+    assert erased == []
+    await bot.tap("forget:yes")
+    assert erased == [(learner.id, True)]  # while the row still says whose threads they are
+    assert bot.learners.by_chat == {}
 
 
 async def test_status_shows_the_settings() -> None:
