@@ -7,17 +7,30 @@ every topic is settled or the limit is reached. Scoring is code too: a verdict p
 answers. The model (EXAMINER_MODEL) only writes the short summary and one recommendation per topic.
 Mastered topics are marked "confirmed"; when the whole level is known, the learner is offered the
 next level and confirms it with a button. Every answer is evidence and moves the ability.
+
+An exam (and the placement test, which shares the loop) is a LangGraph graph that stops after each
+question and goes on, in another job, once the answer is there:
+
+    ask -> wait (interrupt) -> ask -> ... -> finish
+
+The `exams` row stays the truth about what was asked and answered; the graph's saved state only says
+where the exam stands. An exam whose thread is lost is picked up from the row.
 """
 
 from __future__ import annotations
 
 import html
 import logging
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
+from langgraph.types import Command, interrupt
 
 from english_agent.adaptive import AdaptiveTest, Candidate
 from english_agent.knowledge import question_key, start_ability, start_difficulty, topic_meta
@@ -29,6 +42,7 @@ from english_agent.models.practice import QuizQuestion
 from english_agent.models.storage import LearnerRecord
 from english_agent.placement import finish_placement, placement_test
 from english_agent.storage import Stores
+from english_agent.storage.graphs import GraphStorage, learner_thread
 from english_agent.telegram.sender import Sender, TelegramError
 from english_agent.versions import SCHEMA_VERSIONS, build_provenance
 
@@ -87,7 +101,13 @@ async def unseen_counts(stores: Stores, learner: LearnerRecord, topic_ids: list[
 
 
 async def start_exam(
-    stores: Stores, sender: Sender, learner: LearnerRecord, topic_ids: list[str], day: date
+    stores: Stores,
+    sender: Sender,
+    learner: LearnerRecord,
+    topic_ids: list[str],
+    day: date,
+    *,
+    graphs: GraphStorage | None = None,
 ) -> ExamRecord | None:
     """Prepare and open the day's exam with its first question; None when it was started already.
 
@@ -97,7 +117,7 @@ async def start_exam(
     started = await stores.exams.of_day(learner.id, day)
     if started is not None:
         if started.state == "running":
-            await continue_exam(stores, sender, started.id, None)
+            await continue_exam(stores, sender, started.id, None, graphs=graphs)
         return None
     pool = await exam_pool(stores, learner, topic_ids)
     if not pool:
@@ -112,7 +132,7 @@ async def start_exam(
     titles = all_topics()
     names = ", ".join(titles[t].title_ru for t in topic_ids if t in titles)
     await sender.send_text(learner.telegram_chat_id, f"Сегодня экзамен по темам: {html.escape(names)}. Поехали!")
-    await continue_exam(stores, sender, exam.id, None)
+    await continue_exam(stores, sender, exam.id, None, graphs=graphs)
     return exam
 
 
@@ -133,7 +153,88 @@ def _test(exam: ExamRecord) -> tuple[AdaptiveTest, list[Candidate]]:
     return test, pool
 
 
-async def continue_exam(stores: Stores, sender: Sender, exam_id: int, writer: ChatLLM | None) -> str:
+@dataclass(frozen=True)
+class _Sitting:
+    """What the exam's next moves work with: the graph's context."""
+
+    stores: Stores
+    sender: Sender
+    learner: LearnerRecord
+    writer: ChatLLM | None
+
+
+class _ExamState(TypedDict, total=False):
+    exam_id: int
+    happened: str  # the latest move: "asked", "over" (nothing left to ask) or "finished"
+
+
+async def _record(state: _ExamState, runtime: Runtime[_Sitting]) -> ExamRecord:
+    exam = await runtime.context.stores.exams.get(state["exam_id"])
+    assert exam is not None  # `continue_exam` has read it
+    return exam
+
+
+async def _ask(state: _ExamState, runtime: Runtime[_Sitting]) -> dict[str, Any]:
+    """Send the next question, chosen from the answers so far."""
+    sitting, exam = runtime.context, await _record(state, runtime)
+    test, pool = _test(exam)
+    nxt = test.next(pool)
+    if nxt is None:
+        return {"happened": "over"}
+    question = next(q for q in exam.pool if q.question_key == nxt.question_key).question
+    _, poll_id = await sitting.sender.send_poll(
+        sitting.learner.telegram_chat_id,
+        question.question,
+        question.options,
+        correct_option=question.correct_option,
+        explanation=question.explanation_ru,
+    )
+    await sitting.stores.exams.add_poll(exam.id, poll_id, nxt.question_key)
+    return {"happened": "asked"}
+
+
+async def _wait(state: _ExamState) -> dict[str, Any]:
+    """The exam stops here; it goes on when the bot has stored the answer and queued `continue_exam`."""
+    interrupt({"exam_id": state["exam_id"]})
+    return {}
+
+
+async def _finish(state: _ExamState, runtime: Runtime[_Sitting]) -> dict[str, Any]:
+    sitting, exam = runtime.context, await _record(state, runtime)
+    if exam.kind == "placement":
+        await finish_placement(sitting.stores, sitting.sender, exam, sitting.learner)
+    else:
+        await finish_exam(sitting.stores, sitting.sender, exam, sitting.learner, sitting.writer)
+    return {"happened": "finished"}
+
+
+def _after_ask(state: _ExamState) -> Literal["wait", "finish"]:
+    return "wait" if state["happened"] == "asked" else "finish"
+
+
+def _exam_graph() -> StateGraph[_ExamState, _Sitting, _ExamState, _ExamState]:
+    graph = StateGraph(_ExamState, context_schema=_Sitting)
+    graph.add_node("ask", _ask)
+    graph.add_node("wait", _wait)
+    graph.add_node("finish", _finish)
+    graph.add_edge(START, "ask")
+    graph.add_conditional_edges("ask", _after_ask, ["wait", "finish"])
+    graph.add_edge("wait", "ask")
+    graph.add_edge("finish", END)
+    return graph
+
+
+_EXAM = _exam_graph()  # compiled per move: the checkpointer belongs to the process
+
+
+async def continue_exam(
+    stores: Stores,
+    sender: Sender,
+    exam_id: int,
+    writer: ChatLLM | None,
+    *,
+    graphs: GraphStorage | None = None,  # None: every move starts from the exam's row
+) -> str:
     """After an answer: send the next question, or score and report the exam. Returns what happened."""
     exam = await stores.exams.get(exam_id)
     if exam is None or exam.state != "running":
@@ -143,24 +244,19 @@ async def continue_exam(stores: Stores, sender: Sender, exam_id: int, writer: Ch
         return "none"
     if await stores.exams.has_open_poll(exam.id):
         return "waiting"  # one question at a time: the last one is not answered yet
-    test, pool = _test(exam)
-    nxt = test.next(pool)
-    if nxt is None and exam.kind == "placement":
-        await finish_placement(stores, sender, exam, learner)
-        return "finished"
-    if nxt is not None:
-        question = next(q for q in exam.pool if q.question_key == nxt.question_key).question
-        _, poll_id = await sender.send_poll(
-            learner.telegram_chat_id,
-            question.question,
-            question.options,
-            correct_option=question.correct_option,
-            explanation=question.explanation_ru,
-        )
-        await stores.exams.add_poll(exam.id, poll_id, nxt.question_key)
-        return "asked"
-    await finish_exam(stores, sender, exam, learner, writer)
-    return "finished"
+    saver = graphs.saver if graphs is not None else InMemorySaver()
+    graph = _EXAM.compile(checkpointer=saver, name="exam")
+    thread = learner_thread(f"exam:{exam.id}", learner.id)
+    saved = await graph.aget_state(thread)
+    step: Any = {"exam_id": exam.id}
+    if saved.interrupts:
+        step = Command(resume=True)  # the answer itself is in the row
+    elif saved.next:
+        step = None  # the last move failed (Telegram was down): make it again
+    final = await graph.ainvoke(step, thread, context=_Sitting(stores, sender, learner, writer))
+    if final["happened"] == "finished":
+        await saver.adelete_thread(f"exam:{exam.id}")
+    return str(final["happened"])
 
 
 def score(exam: ExamRecord) -> list[TopicResult]:

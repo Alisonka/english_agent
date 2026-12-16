@@ -413,7 +413,7 @@ async def _exam_day(
     """
     stores = runtime.stores
     try:
-        exam = await start_exam(stores, runtime.sender, learner, plan.exam_topic_ids, today)
+        exam = await start_exam(stores, runtime.sender, learner, plan.exam_topic_ids, today, graphs=runtime.graphs)
     except TelegramForbiddenError as error:
         log.info("chat blocked the bot, deactivating: %s", error)
         await stores.learners.deactivate(learner.telegram_chat_id, "blocked")
