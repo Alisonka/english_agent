@@ -59,7 +59,8 @@ flowchart LR
   checks every step and the cheat sheet against the research notes and the level, answers each
   quiz question itself (a key that differs from its answer blocks the step) and sends a step
   with blocking issues back for one rewrite; a step still rejected fails the run, which is
-  retried later. The runner holds the run to `CONTENT_RUN_MAX_CALLS` / `CONTENT_RUN_MAX_COST_USD`
+  retried later and goes on from the stage that failed: what was researched, written and accepted
+  is not paid for twice. The runner holds each attempt to `CONTENT_RUN_MAX_CALLS` / `CONTENT_RUN_MAX_COST_USD`
   and stores a report of it (stages, calls, cost, rewrites) in `lesson_contents.run`. Provenance
   and `sources` are code-owned. Days stored in the old single-lesson schema (`Lesson`) are still
   read and practiced, but no longer written.
@@ -136,7 +137,8 @@ flowchart LR
   `EXAMINER_MODEL` only writes the summary. A level change is offered, and confirmed by the learner.
 - **The Interlocutor** ([interlocutor.py](src/english_agent/interlocutor.py), `TUTOR_MODEL`):
   `/ask` answers a question about the material from the checked steps the learner was sent and
-  their recent errors, with read-only tools and a daily limit.
+  their recent errors, with read-only tools and a daily limit. It remembers the day's earlier
+  questions, so a follow-up («а почему?») has something to refer to.
 - **Feedback** ([feedback.py](src/english_agent/feedback.py)): under a finished quiz the learner
   says whether it was easy, about right or hard; under a step, whether it was clear. The first
   press on a message is one row of evidence, and each word leads somewhere without a model: the
@@ -157,6 +159,30 @@ flowchart LR
   grades it with the real prompt and model and counts the right answers marked wrong (the
   failure that costs a learner's trust) and the wrong ones let through; run it before and after
   any change to the grader.
+
+### Graphs and memory (LangGraph)
+
+Whatever calls a model, loops, or waits for the learner is a [LangGraph](https://docs.langchain.com/oss/python/langgraph)
+graph. What a graph works with (repositories, the Claude client, the bot) is its context; what it has
+produced is its state.
+
+| Graph | Nodes | Saved between runs |
+|---|---|---|
+| The tool loop of every agent ([agent_loop.py](src/english_agent/llm/agent_loop.py)) | model, tools, nudge | no |
+| One forced call with validation ([forced_tool.py](src/english_agent/llm/forced_tool.py)) | ask, check | no |
+| A topic's content ([session_runner.py](src/english_agent/session_runner.py)) | research, plan, steps one by one, then the re-teach steps and the cheat sheet in parallel; each is written, reviewed and rewritten once by a graph of its own | after every stage, until the content is stored |
+| The Mentor's evening ([mentor.py](src/english_agent/mentor.py)) | evidence, reasons, dossier, the agent, commit or close; the [composer](src/english_agent/composer.py) is a graph its tool runs | no |
+| An exam or the placement test ([examiner.py](src/english_agent/examiner.py)) | ask, wait (an interrupt), finish | while it runs |
+| A question to the tutor ([interlocutor.py](src/english_agent/interlocutor.py)) | find the answer, record | the day's questions and replies |
+| Grading and a dispute ([grading.py](src/english_agent/grading.py), [arbiter.py](src/english_agent/arbiter.py)) | grade, store, show, refresh; rule, compensate, reply | no |
+
+Short-term memory is a graph's saved state (its checkpoints, one thread per piece of work); the
+Mentor's long-term memory is LangGraph's Store ([storage/memory.py](src/english_agent/storage/memory.py)).
+Both live in the project's PostgreSQL database, in tables LangGraph creates itself. Saved state is plain
+JSON with a version in `versions.py`: bumping it starts unfinished work over instead of reading an old
+shape. The bot, the queue, the day's sends, FSRS and the policies are not graphs: they have neither a
+model nor an agent's state. The Claude client is the project's own (prompt caching, the day's budget,
+cost, which errors are worth a retry), and traces go to OpenTelemetry; LangSmith is not used.
 
 ## Reproducibility (provenance)
 
@@ -311,7 +337,7 @@ Configuration is read from environment variables or a local `.env` file (see
 | `ARBITER_MODEL` / `ARBITER_EFFORT` | no | `claude-opus-5-5` / `high` | Model that rules on a disputed grade; empty turns the Arbiter off (a dispute is only recorded) |
 | `TUTOR_MODEL` / `TUTOR_DAILY_LIMIT` | no | `claude-sonnet-5-5` / `10` | Model that answers `/ask`, and questions per learner per day; an empty model turns it off |
 | `EXAMINER_MODEL` | no | `claude-sonnet-5-5` | Model that writes an exam report's summary (verdicts are code's); empty uses templates |
-| `CONTENT_RUN_MAX_CALLS` / `CONTENT_RUN_MAX_COST_USD` | no | `60` / `2.0` | Limits of one topic's content run (research, writing, reviews) |
+| `CONTENT_RUN_MAX_CALLS` / `CONTENT_RUN_MAX_COST_USD` | no | `60` / `2.0` | Limits of one attempt at a topic's content (research, writing, reviews) |
 | `REFLECTOR_MODEL` | no | `claude-sonnet-5-5` | Model that reads a learner's new errors and names what keeps going wrong; empty turns the Reflector off |
 | `REFLECTOR_EFFORT` | no | `medium` | Claude API `output_config.effort` for the Reflector |
 | `LLM_MAX_TOKENS` | no | `16000` | Max tokens per LLM call |
@@ -413,9 +439,10 @@ answered that week gets a digest of it: what `/progress` shows.
 
 `/forget` deletes the learner's row and, by the tables' cascades, everything recorded
 about them: lessons sent, answers, grades, errors, cards, evidence, plans, profiles,
-the Mentor's memory, exams. What is shared and names nobody stays (topic content,
-items, question difficulty). Database dumps made before keep the learner until they
-rotate out (see Backups).
+exams. What LangGraph keeps about them (the Mentor's memory, the day's questions to the
+tutor, an exam under way) is deleted just before. What is shared and names nobody stays
+(topic content, items, question difficulty). Database dumps made before keep the learner
+until they rotate out (see Backups).
 
 To give an existing learner a
 schedule other than the defaults, e.g. the values of an older `.env`:
@@ -694,9 +721,17 @@ What is known about the learner:
   the grader. For 14 days that `reflection` steers the learner's practice (a focus item that is
   due or weak gets the first review slot), the grader's explanations (never its verdicts) and the
   hints in the cheat sheet.
-- `journal_entries`, `hypotheses`, `dossiers` — the Mentor's memory: its decisions with the
-  expectations code scores when they come due, what it suspects about the learner, and a short
-  dossier the journal is folded into.
+
+LangGraph's own tables, created by `python -m english_agent.storage setup-graphs`
+([storage/graphs.py](src/english_agent/storage/graphs.py)):
+
+- `store` — the Mentor's memory, one document per record: its journal (decisions with the expectations
+  code scores when they come due), its hypotheses about the learner, and the dossiers the journal is
+  folded into.
+- `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` — the saved state of graphs: content runs that
+  have not finished, exams under way, the day's questions to the tutor.
+
+No foreign key reaches these tables, so `/forget` erases them itself, before the learner's row.
 
 Migrations are managed by [Alembic](migrations/):
 
@@ -768,7 +803,7 @@ src/english_agent/
   models/           # pydantic models: every data shape that is stored or crosses a model call
   prompts/          # system prompts (their fingerprints are part of each output's provenance)
   research/         # research agent, its tools, sitemaps, the allowed sites
-  storage/          # PostgreSQL: SQLAlchemy mappings, repositories
+  storage/          # PostgreSQL: SQLAlchemy mappings, repositories; LangGraph's tables and the Mentor's memory in them
   telegram/         # HTML rendering, the aiogram sender, outgoing rate limits
 
   # content, written once per topic and level
