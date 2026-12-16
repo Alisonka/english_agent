@@ -9,7 +9,6 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from aiogram.methods import SendMessage, SendPoll
-from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy.exc import SQLAlchemyError
 
 from conftest import topic_content_payload
@@ -29,7 +28,6 @@ from english_agent.models.topic import TopicContent
 from english_agent.session_runner import RunThread, TopicSession
 from english_agent.srs import GOOD
 from english_agent.storage import Stores, open_stores
-from english_agent.storage.graphs import GraphStorage
 from english_agent.telegram import Sender, make_bot
 from fakes import (
     FakeEvidence,
@@ -38,6 +36,7 @@ from fakes import (
     FakeLearners,
     FakeLessons,
     fake_contents,
+    fake_graphs,
     fake_items,
     fake_practice,
     fake_stores,
@@ -804,9 +803,7 @@ async def test_the_next_attempt_gets_the_last_ones_progress_until_the_content_is
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stores, _, _ = fake_stores()
-    runtime = pipeline.Runtime(
-        tick_settings(), stores, fake_sender(FakeTelegram()), graphs=GraphStorage(InMemorySaver())
-    )
+    runtime = pipeline.Runtime(tick_settings(), stores, fake_sender(FakeTelegram()), graphs=fake_graphs())
     topic = load_curriculum().topics[0]
     outcomes = iter([session(None, error="LLMUnavailable: HTTP 529"), session(topic_content(topic.id))])
     threads: list[RunThread] = []

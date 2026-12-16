@@ -1,4 +1,4 @@
-"""LangGraph's own tables: where a graph keeps its progress between runs.
+"""LangGraph's own tables: a graph's progress between runs, and the agents' long-term memory.
 
 They live in the project's database, but LangGraph creates and upgrades them itself
 (`setup_graph_storage`): it builds its indexes CONCURRENTLY, which PostgreSQL refuses inside a
@@ -19,6 +19,8 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.store.base import BaseStore
+from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -26,15 +28,28 @@ from sqlalchemy import make_url
 
 from english_agent.config import Settings
 
+MENTOR = "mentor"  # the Store's namespace of the Mentor's memory (storage/memory.py)
+
+
+def mentor_namespace(learner_id: int, *kind: str) -> tuple[str, ...]:
+    return (MENTOR, str(learner_id), *kind)
+
 
 @dataclass(frozen=True)
 class GraphStorage:
     """What the process's graphs save to; tests build it over LangGraph's in-memory classes."""
 
     saver: BaseCheckpointSaver[Any]
+    store: BaseStore
 
     async def erase_learner(self, learner_id: int) -> None:
-        """Delete every thread of the learner (`learner_thread`): the tables' cascades do not reach them."""
+        """Delete the Mentor's memory of the learner and every thread of theirs (`learner_thread`).
+
+        The learner's row cascades to the project's own tables only, not to these.
+        """
+        while memories := await self.store.asearch(mentor_namespace(learner_id), limit=1000):
+            for memory in memories:
+                await self.store.adelete(memory.namespace, memory.key)
         tagged = self.saver.alist(None, filter={"learner_id": learner_id})
         for thread_id in {checkpoint.config["configurable"]["thread_id"] async for checkpoint in tagged}:
             await self.saver.adelete_thread(thread_id)
@@ -64,10 +79,11 @@ def _pool(settings: Settings) -> AsyncConnectionPool[AsyncConnection[DictRow]]:
 @asynccontextmanager
 async def open_graph_storage(settings: Settings) -> AsyncIterator[GraphStorage]:
     async with _pool(settings) as pool:
-        yield GraphStorage(AsyncPostgresSaver(pool))
+        yield GraphStorage(AsyncPostgresSaver(pool), AsyncPostgresStore(pool))
 
 
 async def setup_graph_storage(settings: Settings) -> None:
     """Create or upgrade LangGraph's tables; safe to run again."""
     async with _pool(settings) as pool:
         await AsyncPostgresSaver(pool).setup()
+        await AsyncPostgresStore(pool).setup()

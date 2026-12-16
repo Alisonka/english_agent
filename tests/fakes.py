@@ -5,6 +5,9 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.memory import InMemoryStore
+
 from english_agent.llm import AssistantTurn
 from english_agent.models.cefr import Cefr
 from english_agent.models.content_order import ContentBrief, ContentOrder, OrderStatus
@@ -55,6 +58,7 @@ from english_agent.models.topic import LessonStep, TopicContent
 from english_agent.research.models import PageContent, SearchHit
 from english_agent.research.sites import Site
 from english_agent.research.tools import rank_urls
+from english_agent.storage.graphs import GraphStorage
 from english_agent.storage.repositories import LessonAlreadySentError, Stores, _taught_columns
 from english_agent.versions import SCHEMA_VERSIONS
 
@@ -1239,6 +1243,11 @@ def fake_contents(stores: Stores) -> FakeContents:
 def fake_profiles(stores: Stores) -> FakeProfiles:
     assert isinstance(stores.profiles, FakeProfiles)
     return stores.profiles
+
+
+def fake_graphs(saver: InMemorySaver | None = None) -> GraphStorage:
+    """Graph storage in memory; pass the saver to look at what was saved."""
+    return GraphStorage(InMemorySaver() if saver is None else saver, InMemoryStore())
 
 
 class ScriptedLLM:

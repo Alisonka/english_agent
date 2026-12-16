@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime
 from typing import Any, cast
 
 import pytest
+from langgraph.store.memory import InMemoryStore
 
 from english_agent.config import Settings
 from english_agent.diagnostician import readable_errors
@@ -63,7 +64,7 @@ async def setup(
         sender=cast(Any, None),  # a session never sends
     )
     repos = MentorRepos(
-        memory=MentorMemoryRepo(sessions),
+        memory=MentorMemoryRepo(InMemoryStore(), EvidenceRepo(sessions)),
         knowledge=KnowledgeRepo(sessions, SCHEDULER),
         evidence=EvidenceRepo(sessions),
         plans=PlanRepo(sessions),
