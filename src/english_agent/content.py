@@ -16,8 +16,6 @@ import socket
 from english_agent.config import Settings
 from english_agent.versions import SCHEMA_VERSIONS, prompt_fingerprint
 
-LEGACY_CONTENT_KEY = "legacy"  # lessons backfilled from before shared content (migration 0005)
-
 
 def content_key(settings: Settings) -> str:
     """The generation recipe: topic-content schema, every prompt of the run, the models (the Critic's too)."""

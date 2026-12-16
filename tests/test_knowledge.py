@@ -95,7 +95,7 @@ async def test_graded_answers_move_ability_and_difficulty_and_keep_the_delta(
     keys = [e.payload["question_key"] for e in evidence]
     stats = await knowledge.questions(keys)
     assert {stat.answers for stat in stats.values()} == {1} and {s.item_id for s in stats.values()} == {item_id}
-    assert [s.question_key for s in await knowledge.item_questions([item_id])] == sorted(keys)
+    assert sorted(stats) == sorted(keys)
 
 
 # --- element and topic status -------------------------------------------------------

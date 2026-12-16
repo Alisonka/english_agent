@@ -76,6 +76,8 @@ class LearnerRow(Base):
     # /goal and /interests: what the course leans towards and the themes of personal exercises.
     goal: Mapped[str | None] = mapped_column(String(16))
     interests: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
+    # The Sunday whose weekly digest was claimed: the claim that sends it once (`LearnerRepo.claim_digest`).
+    digest_sent_on: Mapped[date | None] = mapped_column(Date)
 
 
 class LessonRow(Base):
@@ -313,6 +315,7 @@ EVIDENCE_KINDS = (
     "tutor_question",
     "missed_day",
     "dispute",
+    "feedback",
 )
 
 
@@ -325,6 +328,8 @@ class EvidenceRow(Base):
         # Agents read "this learner's evidence since the last session", optionally for one topic.
         Index("ix_evidence_learner_id_occurred_at", "learner_id", "occurred_at"),
         Index("ix_evidence_learner_id_topic_id", "learner_id", "topic_id"),
+        # The operator's view counts what learners said across all of them, by time.
+        Index("ix_evidence_feedback", "occurred_at", postgresql_where=text("kind = 'feedback'")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -339,64 +344,6 @@ class EvidenceRow(Base):
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     # Set when the event no longer counts (an overturned grade); cancelled evidence cannot be cited.
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = _created_at()
-
-
-class JournalEntryRow(Base):
-    """The Mentor's journal (`models.mentor.JournalEntry`): append-only, outcomes filled in by code."""
-
-    __tablename__ = "journal_entries"
-    __table_args__ = (
-        CheckConstraint("outcome IN ('met', 'not_met', 'insufficient')", name="outcome"),
-        Index("ix_journal_entries_learner_id_created_at", "learner_id", "created_at"),
-        # The checker reads "expectations due and not checked yet".
-        Index(
-            "ix_journal_entries_unchecked", "due_on", postgresql_where=text("outcome IS NULL AND due_on IS NOT NULL")
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    learner_id: Mapped[int] = mapped_column(ForeignKey("learners.id", ondelete="CASCADE"))
-    decision: Mapped[str] = mapped_column(Text)
-    reason: Mapped[str] = mapped_column(Text)
-    evidence_ids: Mapped[list[int]] = mapped_column(JSONB)
-    # `Expectation.model_dump(mode="json")`; NULL for a decision that expects nothing checkable.
-    expectation: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
-    due_on: Mapped[date | None] = mapped_column(Date)  # copied from the expectation, for the index
-    outcome: Mapped[str | None] = mapped_column(String(16))
-    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = _created_at()
-
-
-class HypothesisRow(Base):
-    __tablename__ = "hypotheses"
-    __table_args__ = (
-        CheckConstraint("status IN ('open', 'probing', 'confirmed', 'refuted', 'stale')", name="status"),
-        Index("ix_hypotheses_learner_id_status", "learner_id", "status"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    learner_id: Mapped[int] = mapped_column(ForeignKey("learners.id", ondelete="CASCADE"))
-    statement_ru: Mapped[str] = mapped_column(Text)
-    topic_id: Mapped[str | None] = mapped_column(String(100))
-    item_ids: Mapped[list[int]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
-    evidence_ids: Mapped[list[int]] = mapped_column(JSONB)
-    status: Mapped[str] = mapped_column(String(16))
-    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    last_evidence_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-
-class DossierRow(Base):
-    """Append-only versions of `models.mentor.Dossier`; the newest is the learner's dossier."""
-
-    __tablename__ = "dossiers"
-    __table_args__ = (Index("ix_dossiers_learner_id_created_at", "learner_id", "created_at"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    learner_id: Mapped[int] = mapped_column(ForeignKey("learners.id", ondelete="CASCADE"))
-    until_entry_id: Mapped[int] = mapped_column(Integer)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = _created_at()
 
 

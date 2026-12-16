@@ -15,7 +15,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any, Protocol
 from typing import cast as narrow
 
-from sqlalchemy import CursorResult, cast, func, or_, select, tuple_, update
+from sqlalchemy import CursorResult, cast, delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,32 +35,27 @@ from english_agent.knowledge import (
     topic_meta,
     topic_status,
 )
-from english_agent.mentor_memory import STALE_AFTER, Observation, can_move, evaluate_expectation
+from english_agent.mentor_memory import Observation
 from english_agent.models.cefr import Cefr
 from english_agent.models.content_order import ContentBrief, ContentOrder, OrderStatus
 from english_agent.models.exam import ExamKind, ExamRecord, ExamReport, PoolQuestion
 from english_agent.models.exercise import BankExercise
 from english_agent.models.knowledge import LearnerAbility, QuestionStat
 from english_agent.models.lesson import Lesson
-from english_agent.models.mentor import (
-    CLOSED_HYPOTHESES,
-    Dossier,
-    Expectation,
-    Hypothesis,
-    HypothesisStatus,
-    JournalEntry,
-)
-from english_agent.models.plan import DayPlan, DayPlanRecord
+from english_agent.models.mentor import Expectation
+from english_agent.models.plan import PRACTICE_DAYS, DayPlan, DayPlanRecord
 from english_agent.models.practice import QuizQuestion, TranslationGrade
 from english_agent.models.profile import LearnerProfile
 from english_agent.models.run import RunReport
-from english_agent.models.schedule import LearnerSchedule
+from english_agent.models.schedule import LearnerSchedule, local_today
 from english_agent.models.storage import (
     CORE_SLUG,
     AskedHistory,
     CardMemory,
     CardRecord,
     ClaimOutcome,
+    DayAnswers,
+    DeliveredDay,
     ErrorRecord,
     EvidenceKind,
     EvidenceRecord,
@@ -86,6 +81,7 @@ from english_agent.models.storage import (
     QuizPollRecord,
     QuizResult,
     SentStep,
+    SilentDay,
     TranslationAnswerRecord,
     core_item_key,
 )
@@ -96,15 +92,12 @@ from english_agent.storage.orm import (
     CardRow,
     ContentOrderRow,
     DayPlanRow,
-    DossierRow,
     ErrorRow,
     EvidenceRow,
     ExamPollRow,
     ExamRow,
     ExerciseRow,
-    HypothesisRow,
     ItemRow,
-    JournalEntryRow,
     LearnerAbilityRow,
     LearnerProfileRow,
     LearnerRow,
@@ -152,11 +145,13 @@ class LearnerStore(Protocol):
 
     async def set_interests(self, telegram_chat_id: str, interests: list[str]) -> LearnerRecord | None: ...
 
+    async def claim_digest(self, learner_id: int, sunday: date) -> bool: ...
+
+    async def erase(self, telegram_chat_id: str) -> bool: ...
+
 
 class LessonStore(Protocol):
     async def get(self, learner_id: int, day: date) -> LessonRecord | None: ...
-
-    async def sent_on(self, learner_id: int, day: date) -> bool: ...
 
     async def record_sent(
         self,
@@ -173,13 +168,13 @@ class LessonStore(Protocol):
         self, learner_id: int, day: date, *, topic_id: str, cefr: Cefr, reason: str, curriculum_version: int | None
     ) -> LessonRecord: ...
 
-    async def list_sent(self) -> list[LessonRecord]: ...
-
-    async def statuses(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonStatus]: ...
-
-    async def sent_topic_ids(self, learner_id: int, cefr: Cefr) -> set[str]: ...
+    async def record_practice_day(
+        self, learner_id: int, day: date, *, day_type: str, cefr: Cefr, curriculum_version: int | None
+    ) -> LessonRecord: ...
 
     async def sent_steps(self, learner_id: int, cefr: Cefr) -> list[SentStep]: ...
+
+    async def delivered_days(self, learner_id: int, before: date, *, limit: int = 14) -> list[DeliveredDay]: ...
 
     async def taught_step(self, learner_id: int, item_key: str) -> LessonRecord | None: ...
 
@@ -229,7 +224,9 @@ class LessonContentStore(Protocol):
         self, content_id: int, content: Lesson | TopicContent, *, run: RunReport | None = None
     ) -> LessonContentRecord: ...
 
-    async def fail(self, content_id: int, reason: str, *, run: RunReport | None = None) -> LessonContentRecord: ...
+    async def fail(
+        self, content_id: int, reason: str, *, run: RunReport | None = None, attempted: bool = True
+    ) -> LessonContentRecord: ...
 
     async def get(self, content_id: int) -> LessonContentRecord | None: ...
 
@@ -296,6 +293,8 @@ class PracticeStore(Protocol):
 
     async def wrong_quiz_items(self, lesson_id: int) -> set[int]: ...
 
+    async def silent_days(self, learner_id: int, before: date, *, limit: int) -> list[SilentDay]: ...
+
     async def errors_for_items(self, learner_id: int, item_ids: list[int]) -> list[ErrorRecord]: ...
 
     async def finish_translation_answer(self, answer_id: int, grade: TranslationGrade) -> TranslationAnswerRecord: ...
@@ -348,6 +347,8 @@ class PlanStore(Protocol):
 
     async def start(self, learner_id: int, day: date) -> bool: ...
 
+    async def record_trajectory(self, learner_id: int, day: date, trajectory: list[dict[str, Any]]) -> None: ...
+
     async def commit(
         self, plan: DayPlan, *, trajectory: list[dict[str, Any]] | None = None, now: datetime
     ) -> DayPlanRecord: ...
@@ -360,6 +361,10 @@ class EvidenceStore(Protocol):
 
     async def count_since(self, learner_id: int, kind: EvidenceKind, since: datetime) -> int: ...
 
+    async def of_kind(self, learner_id: int, kind: EvidenceKind, since: datetime) -> list[EvidenceRecord]: ...
+
+    async def daily_answers(self, learner_id: int, timezone: str, since: datetime) -> list[DayAnswers]: ...
+
     async def question_keys(self, learner_id: int) -> set[str]: ...
 
     async def record(
@@ -371,7 +376,7 @@ class EvidenceStore(Protocol):
         topic_id: str | None,
         payload: dict[str, Any],
         at: datetime,
-    ) -> None: ...
+    ) -> bool: ...
 
 
 class OrderStore(Protocol):
@@ -426,6 +431,10 @@ class ExamStore(Protocol):
     async def finish(self, exam_id: int, report: ExamReport, now: datetime) -> None: ...
 
     async def last_exam_on(self, learner_id: int) -> date | None: ...
+
+    async def of_day(self, learner_id: int, day: date) -> ExamRecord | None: ...
+
+    async def examined_topics(self, learner_id: int) -> set[str]: ...
 
 
 @dataclass(frozen=True)
@@ -541,6 +550,13 @@ async def _delivery_topic(session: AsyncSession, delivery_id: int) -> str | None
     )
 
 
+async def _asked_as_probe(session: AsyncSession, poll: QuizPollRow) -> bool:
+    """Whether the poll asked one of the day plan's probe questions (its reason is kept in the delivery's block)."""
+    block = await session.scalar(select(PracticeDeliveryRow.payload).where(PracticeDeliveryRow.id == poll.delivery_id))
+    questions = (block or {}).get("questions") or []
+    return poll.position < len(questions) and questions[poll.position].get("reason") == "probe"
+
+
 async def _add_evidence(
     session: AsyncSession,
     *,
@@ -555,8 +571,8 @@ async def _add_evidence(
     question_text: str | None = None,
     question_kind: str | None = None,
     correct: bool | None = None,
-) -> None:
-    """Record one event inside the caller's transaction; a replayed `source_ref` is a no-op.
+) -> bool:
+    """Record one event inside the caller's transaction; False for a replayed `source_ref`, a no-op.
 
     The topic is the item's own (practice is cumulative: a sentence may come from an earlier topic),
     else the lesson's. A graded answer to a bank question (`question_text`, `correct`) also moves the
@@ -584,11 +600,12 @@ async def _add_evidence(
         .returning(EvidenceRow.id)
     )
     if evidence_id is None or key is None or correct is None:
-        return
+        return evidence_id is not None
     delta = await _apply_elo(session, learner_id, key, item_id, topic_id, question_kind or "quiz", correct)
     await session.execute(
         update(EvidenceRow).where(EvidenceRow.id == evidence_id).values(payload={**values, "elo": delta.model_dump()})
     )
+    return True
 
 
 async def _seed_critic_priors(session: AsyncSession, content: TopicContent) -> None:
@@ -901,6 +918,31 @@ class LearnerRepo:
         """Replace the learner's interests (already parsed: see `bot.handlers.parse_interests`)."""
         return await self._change(telegram_chat_id, interests=interests)
 
+    async def erase(self, telegram_chat_id: str) -> bool:
+        """Delete the learner and, by the tables' cascades, everything recorded about them.
+
+        Lessons sent, answers, grades, errors, cards, evidence, plans, profiles, the Mentor's memory,
+        exams and personal exercises go with the row. What stays is shared and names nobody: the
+        topics' content, the items, the difficulty of bank questions. False for an unknown chat.
+        """
+        statement = delete(LearnerRow).where(LearnerRow.telegram_chat_id == telegram_chat_id).returning(LearnerRow.id)
+        async with session_scope(self._sessions) as session:
+            return await session.scalar(statement) is not None
+
+    async def claim_digest(self, learner_id: int, sunday: date) -> bool:
+        """Take the week's digest for sending; False when it was claimed already (a job delivered twice)."""
+        statement = (
+            update(LearnerRow)
+            .where(
+                LearnerRow.id == learner_id,
+                or_(LearnerRow.digest_sent_on.is_(None), LearnerRow.digest_sent_on < sunday),
+            )
+            .values(digest_sent_on=sunday)
+            .returning(LearnerRow.id)
+        )
+        async with session_scope(self._sessions) as session:
+            return await session.scalar(statement) is not None
+
 
 class LessonRepo:
     def __init__(self, sessions: SessionFactory) -> None:
@@ -916,11 +958,6 @@ class LessonRepo:
         async with session_scope(self._sessions) as session:
             row = await self._find(session, learner_id, day)
             return None if row is None else LessonRecord.model_validate(row)
-
-    async def sent_on(self, learner_id: int, day: date) -> bool:
-        async with session_scope(self._sessions) as session:
-            row = await self._find(session, learner_id, day)
-            return row is not None and row.status == "sent"
 
     async def record_sent(
         self,
@@ -962,36 +999,6 @@ class LessonRepo:
             sent_at=None,
         )
 
-    async def list_sent(self) -> list[LessonRecord]:
-        """Every sent lesson, oldest first. For maintenance commands: one lesson a day, so no paging."""
-        async with session_scope(self._sessions) as session:
-            rows = await session.scalars(
-                select(LessonRow).where(LessonRow.status == "sent").order_by(LessonRow.lesson_date, LessonRow.id)
-            )
-            return [LessonRecord.model_validate(row) for row in rows]
-
-    async def statuses(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonStatus]:
-        """The status of each (learner id, day) that has a row; one query, no payloads."""
-        if not keys:
-            return {}
-        async with session_scope(self._sessions) as session:
-            rows = await session.execute(
-                select(LessonRow.learner_id, LessonRow.lesson_date, LessonRow.status).where(
-                    tuple_(LessonRow.learner_id, LessonRow.lesson_date).in_(keys)
-                )
-            )
-            return {(learner_id, day): narrow(LessonStatus, status) for learner_id, day, status in rows}
-
-    async def sent_topic_ids(self, learner_id: int, cefr: Cefr) -> set[str]:
-        """Topics of this level the learner already got: the next lesson is the first topic not in here."""
-        async with session_scope(self._sessions) as session:
-            rows = await session.scalars(
-                select(LessonRow.topic_id).where(
-                    LessonRow.learner_id == learner_id, LessonRow.cefr == cefr, LessonRow.status == "sent"
-                )
-            )
-            return set(rows)
-
     async def sent_steps(self, learner_id: int, cefr: Cefr) -> list[SentStep]:
         """Every step the learner has been sent at this level, oldest first (no payloads)."""
         async with session_scope(self._sessions) as session:
@@ -1022,6 +1029,29 @@ class LessonRepo:
                 )
                 for row in rows
             ]
+
+    async def delivered_days(self, learner_id: int, before: date, *, limit: int = 14) -> list[DeliveredDay]:
+        """The latest `limit` days before `before` on which something went out, oldest first.
+
+        A sent step, or a day without one (reviews, an exam, a light day). A day that failed, was
+        closed unsent or only marks a pause is not one: a gap between two of these days is a pause.
+        """
+        practice_day = (LessonRow.status == "skipped") & LessonRow.topic_id.in_(sorted(PRACTICE_DAYS))
+        async with session_scope(self._sessions) as session:
+            rows = await session.execute(
+                select(LessonRow.lesson_date, LessonRow.status, LessonRow.topic_id)
+                .where(
+                    LessonRow.learner_id == learner_id,
+                    LessonRow.lesson_date < before,
+                    or_(LessonRow.status == "sent", practice_day),
+                )
+                .order_by(LessonRow.lesson_date.desc())
+                .limit(limit)
+            )
+            days = [
+                DeliveredDay(day=day, kind="step" if status == "sent" else topic_id) for day, status, topic_id in rows
+            ]
+        return days[::-1]
 
     async def taught_step(self, learner_id: int, item_key: str) -> LessonRecord | None:
         """The learner's own main-variant row that taught `item_key` (`<topic>:<slug>`); the review bank source."""
@@ -1188,6 +1218,33 @@ class LessonRepo:
             )
             return int(narrow(CursorResult[Any], result).rowcount or 0)
 
+    async def record_practice_day(
+        self, learner_id: int, day: date, *, day_type: str, cefr: Cefr, curriculum_version: int | None
+    ) -> LessonRecord:
+        """The row of a day without a step (reviews, an exam): closed for delivery, and no part of the course.
+
+        It is "skipped", so the scheduler stops offering the day and progression does not count it; its
+        `topic_id` holds the day type. A row already there is returned as it is.
+        """
+        statement = (
+            insert(LessonRow)
+            .values(
+                learner_id=learner_id,
+                lesson_date=day,
+                topic_id=day_type,
+                cefr=cefr,
+                curriculum_version=curriculum_version,
+                schema_version=SCHEMA_VERSIONS["lesson"],
+                status="skipped",
+            )
+            .on_conflict_do_nothing(index_elements=["learner_id", "lesson_date"])
+        )
+        async with session_scope(self._sessions) as session:
+            await session.execute(statement)
+            row = await self._find(session, learner_id, day)
+            assert row is not None
+            return LessonRecord.model_validate(row)
+
     async def _save(self, learner_id: int, day: date, **values: Any) -> LessonRecord:
         """Insert the day's row, or overwrite an earlier failed attempt; a sent lesson is final."""
         async with session_scope(self._sessions) as session:
@@ -1300,12 +1357,18 @@ class LessonContentRepo:
             await session.flush()
             return LessonContentRecord.model_validate(row)
 
-    async def fail(self, content_id: int, reason: str, *, run: RunReport | None = None) -> LessonContentRecord:
+    async def fail(
+        self, content_id: int, reason: str, *, run: RunReport | None = None, attempted: bool = True
+    ) -> LessonContentRecord:
+        """Record a failed run. `attempted=False`: the run never reached the model (an outage, the
+        day's budget), so it is not one of the topic's attempts; the cool-down before the next still holds."""
         async with session_scope(self._sessions) as session:
             row = await session.get_one(LessonContentRow, content_id, with_for_update=True)
             if row.status != "ready":  # a late failure never overwrites content another worker finished
                 row.status, row.error = "failed", reason
                 row.run = run.model_dump(mode="json") if run is not None else None
+                if not attempted:
+                    row.attempts = max(row.attempts - 1, 0)
             await session.flush()
             return LessonContentRecord.model_validate(row)
 
@@ -1654,6 +1717,50 @@ class EvidenceRepo:
             rows = await session.scalars(select(key).where(EvidenceRow.learner_id == learner_id, key.is_not(None)))
             return {row for row in rows if row}
 
+    async def of_kind(self, learner_id: int, kind: EvidenceKind, since: datetime) -> list[EvidenceRecord]:
+        """The learner's evidence of one kind from `since` on (not cancelled), oldest first."""
+        async with session_scope(self._sessions) as session:
+            rows = await session.scalars(
+                select(EvidenceRow)
+                .where(
+                    EvidenceRow.learner_id == learner_id,
+                    EvidenceRow.kind == kind,
+                    EvidenceRow.occurred_at >= since,
+                    EvidenceRow.cancelled_at.is_(None),
+                )
+                .order_by(EvidenceRow.occurred_at, EvidenceRow.id)
+            )
+            return [EvidenceRecord.model_validate(row) for row in rows]
+
+    async def daily_answers(self, learner_id: int, timezone: str, since: datetime) -> list[DayAnswers]:
+        """Per day of the learner's own calendar from `since` on: graded answers and the right ones.
+
+        Overturned answers and left-out translation sentences are not counted; days without an
+        answer are not listed.
+        """
+        day = func.date(func.timezone(timezone, EvidenceRow.occurred_at))
+        right = or_(
+            EvidenceRow.payload["is_correct"].as_boolean().is_(True),
+            EvidenceRow.payload["verdict"].as_string() == "correct",
+        )
+        statement = (
+            select(day, func.count(), func.count().filter(right))
+            .where(
+                EvidenceRow.learner_id == learner_id,
+                EvidenceRow.kind.in_(GRADED_KINDS),
+                EvidenceRow.cancelled_at.is_(None),
+                EvidenceRow.occurred_at >= since,
+                func.coalesce(EvidenceRow.payload["verdict"].as_string(), "") != "missing",
+            )
+            .group_by(day)
+            .order_by(day)
+        )
+        async with session_scope(self._sessions) as session:
+            return [
+                DayAnswers(day=on, answers=answers, correct=correct)
+                for on, answers, correct in await session.execute(statement)
+            ]
+
     async def count_since(self, learner_id: int, kind: EvidenceKind, since: datetime) -> int:
         async with session_scope(self._sessions) as session:
             count = await session.scalar(
@@ -1672,10 +1779,13 @@ class EvidenceRepo:
         topic_id: str | None,
         payload: dict[str, Any],
         at: datetime,
-    ) -> None:
-        """An event that is not an answer (a tutor question, a missed day); a replayed source_ref is a no-op."""
+    ) -> bool:
+        """An event that is not an answer (a tutor question, a missed day, a word of feedback).
+
+        False when its `source_ref` is already recorded: the replay changes nothing.
+        """
         async with session_scope(self._sessions) as session:
-            await _add_evidence(
+            return await _add_evidence(
                 session,
                 learner_id=learner_id,
                 kind=kind,
@@ -1695,6 +1805,37 @@ class EvidenceRepo:
         """
         async with session_scope(self._sessions) as session:
             return await _invalid_citations(session, learner_id, evidence_ids, topic_id=topic_id)
+
+    async def observations(
+        self, learner_id: int, expectation: Expectation, since: datetime, until: datetime
+    ) -> list[Observation]:
+        """The learner's graded answers on the expectation's topic or item in [since, until)."""
+        statement = (
+            select(EvidenceRow.kind, EvidenceRow.payload, ErrorRow.error_type)
+            .outerjoin(ErrorRow, ErrorRow.id == EvidenceRow.error_id)
+            .where(
+                EvidenceRow.learner_id == learner_id,
+                EvidenceRow.kind.in_(("quiz_answer", "translation_sentence", "exam_answer", "probe")),
+                EvidenceRow.cancelled_at.is_(None),
+                EvidenceRow.occurred_at >= since,
+                EvidenceRow.occurred_at < until,
+            )
+        )
+        if expectation.item_id is not None:
+            statement = statement.where(EvidenceRow.item_id == expectation.item_id)
+        else:
+            statement = statement.where(EvidenceRow.topic_id == expectation.topic_id)
+        observations: list[Observation] = []
+        async with session_scope(self._sessions) as session:
+            for kind, payload, error_type in await session.execute(statement):
+                if kind == "translation_sentence":
+                    if payload.get("verdict") == "missing":
+                        continue
+                    correct = payload.get("verdict") == "correct"
+                else:
+                    correct = bool(payload.get("is_correct"))
+                observations.append(Observation(correct=correct, error_type=error_type or payload.get("error_type")))
+        return observations
 
 
 class InvalidCitationsError(ValueError):
@@ -1719,13 +1860,6 @@ async def _invalid_citations(
         statement = statement.where(EvidenceRow.topic_id == topic_id)
     valid = set(await session.scalars(statement))
     return [evidence_id for evidence_id in evidence_ids if evidence_id not in valid]
-
-
-async def _require_citations(session: AsyncSession, learner_id: int, evidence_ids: list[int]) -> None:
-    if not evidence_ids:
-        raise InvalidCitationsError([])
-    if invalid := await _invalid_citations(session, learner_id, evidence_ids):
-        raise InvalidCitationsError(invalid)
 
 
 class ContentOrderRepo:
@@ -1914,6 +2048,24 @@ class ExamRepo:
                 select(func.max(ExamRow.plan_date)).where(ExamRow.learner_id == learner_id, ExamRow.kind == "exam")
             )
 
+    async def of_day(self, learner_id: int, day: date) -> ExamRecord | None:
+        """The learner's exam of `day` (not a placement test), if one was started."""
+        async with session_scope(self._sessions) as session:
+            row = await session.scalar(
+                select(ExamRow).where(
+                    ExamRow.learner_id == learner_id, ExamRow.plan_date == day, ExamRow.kind == "exam"
+                )
+            )
+            return None if row is None else ExamRecord.model_validate(row)
+
+    async def examined_topics(self, learner_id: int) -> set[str]:
+        """Every topic an exam of the learner covered, whatever its verdict."""
+        async with session_scope(self._sessions) as session:
+            blocks = await session.scalars(
+                select(ExamRow.topic_ids).where(ExamRow.learner_id == learner_id, ExamRow.kind == "exam")
+            )
+            return {topic for block in blocks for topic in block}
+
 
 class PlanRepo:
     """Day plans: committed once per learner and day; committing again returns the plan already there."""
@@ -1939,16 +2091,32 @@ class PlanRepo:
         async with session_scope(self._sessions) as session:
             return await session.scalar(statement) is not None
 
+    async def record_trajectory(self, learner_id: int, day: date, trajectory: list[dict[str, Any]]) -> None:
+        """Keep the trace of a session that ended without a plan; the day stays open for the morning."""
+        async with session_scope(self._sessions) as session:
+            await session.execute(
+                update(DayPlanRow)
+                .where(
+                    DayPlanRow.learner_id == learner_id,
+                    DayPlanRow.plan_date == day,
+                    DayPlanRow.state.in_(("pending", "running")),
+                )
+                .values(trajectory=trajectory)
+            )
+
     async def commit(
         self, plan: DayPlan, *, trajectory: list[dict[str, Any]] | None = None, now: datetime
     ) -> DayPlanRecord:
-        """Fix the plan for its day; a day already committed keeps its plan (a replayed commit is a no-op)."""
+        """Fix the plan for its day; a day already committed keeps its plan (a replayed commit is a no-op).
+
+        Without a `trajectory`, the trace of an earlier session for the day stays.
+        """
         state = "committed" if plan.source == "agent" else "fallback"
         values = {"state": state, "plan": plan.model_dump(mode="json"), "trajectory": trajectory, "committed_at": now}
         statement = insert(DayPlanRow).values(learner_id=plan.learner_id, plan_date=plan.plan_date, **values)
         statement = statement.on_conflict_do_update(
             index_elements=["learner_id", "plan_date"],
-            set_=values,
+            set_={key: value for key, value in values.items() if key != "trajectory" or trajectory is not None},
             where=DayPlanRow.state.in_(("pending", "running")),
         )
         async with session_scope(self._sessions) as session:
@@ -2098,287 +2266,6 @@ class KnowledgeRepo:
             rows = await session.scalars(select(QuestionStatRow).where(QuestionStatRow.question_key.in_(keys)))
             return {row.question_key: QuestionStat.model_validate(row) for row in rows}
 
-    async def item_questions(self, item_ids: list[int]) -> list[QuestionStat]:
-        """Every calibrated question of these items (for the item's mastery)."""
-        if not item_ids:
-            return []
-        async with session_scope(self._sessions) as session:
-            rows = await session.scalars(
-                select(QuestionStatRow)
-                .where(QuestionStatRow.item_id.in_(item_ids))
-                .order_by(QuestionStatRow.question_key)
-            )
-            return [QuestionStat.model_validate(row) for row in rows]
-
-
-class MentorMemoryRepo:
-    """The Mentor's journal, hypotheses and dossier; outcomes and statuses are written by code only."""
-
-    def __init__(self, sessions: SessionFactory) -> None:
-        self._sessions = sessions
-
-    # -- journal -------------------------------------------------------------------
-
-    async def add_entry(
-        self,
-        learner_id: int,
-        *,
-        decision: str,
-        reason: str,
-        evidence_ids: list[int],
-        expectation: Expectation | None = None,
-    ) -> JournalEntry:
-        """Append a decision; raises `InvalidCitationsError` unless every cited id can back it."""
-        async with session_scope(self._sessions) as session:
-            await _require_citations(session, learner_id, evidence_ids)
-            row = JournalEntryRow(
-                learner_id=learner_id,
-                decision=decision,
-                reason=reason,
-                evidence_ids=evidence_ids,
-                expectation=expectation.model_dump(mode="json") if expectation is not None else None,
-                due_on=expectation.due_on if expectation is not None else None,
-            )
-            session.add(row)
-            await session.flush()
-            return JournalEntry.model_validate(row)
-
-    async def entries(self, learner_id: int, *, after_id: int = 0, limit: int = 100) -> list[JournalEntry]:
-        """The learner's entries newer than `after_id`, oldest first (at most `limit`, the newest ones)."""
-        async with session_scope(self._sessions) as session:
-            rows = await session.scalars(
-                select(JournalEntryRow)
-                .where(JournalEntryRow.learner_id == learner_id, JournalEntryRow.id > after_id)
-                .order_by(JournalEntryRow.id.desc())
-                .limit(limit)
-            )
-            return sorted((JournalEntry.model_validate(row) for row in rows), key=lambda entry: entry.id)
-
-    async def check_due_expectations(self, today: date, now: datetime) -> int:
-        """Compute the outcome of every expectation due by `today` that has none yet; returns how many.
-
-        The window is from the entry to the end of `due_on` (UTC). A translation sentence the learner
-        left out is not an answer and does not count.
-        """
-        checked = 0
-        async with session_scope(self._sessions) as session:
-            due = await session.scalars(
-                select(JournalEntryRow)
-                .where(JournalEntryRow.outcome.is_(None), JournalEntryRow.due_on <= today)
-                .with_for_update(skip_locked=True)
-            )
-            for row in due:
-                assert row.expectation is not None
-                expectation = Expectation.model_validate(row.expectation)
-                until = datetime.combine(expectation.due_on + timedelta(days=1), datetime.min.time(), UTC)
-                observations = await _observations(session, row.learner_id, expectation, row.created_at, until)
-                row.outcome, row.checked_at = evaluate_expectation(expectation, observations), now
-                checked += 1
-        return checked
-
-    # -- hypotheses ------------------------------------------------------------------
-
-    async def open_hypothesis(
-        self,
-        learner_id: int,
-        *,
-        statement_ru: str,
-        evidence_ids: list[int],
-        topic_id: str | None = None,
-        item_ids: list[int] | None = None,
-        now: datetime,
-    ) -> Hypothesis:
-        async with session_scope(self._sessions) as session:
-            await _require_citations(session, learner_id, evidence_ids)
-            row = HypothesisRow(
-                learner_id=learner_id,
-                statement_ru=statement_ru,
-                topic_id=topic_id,
-                item_ids=item_ids or [],
-                evidence_ids=evidence_ids,
-                status="open",
-                opened_at=now,
-                last_evidence_at=now,
-            )
-            session.add(row)
-            await session.flush()
-            return Hypothesis.model_validate(row)
-
-    async def move_hypothesis(
-        self, learner_id: int, hypothesis_id: int, status: HypothesisStatus, *, evidence_ids: list[int], now: datetime
-    ) -> Hypothesis:
-        """Move a hypothesis on the evidence that moved it; raises `ValueError` for a move the rules forbid."""
-        async with session_scope(self._sessions) as session:
-            row = await session.get(HypothesisRow, hypothesis_id, with_for_update=True)
-            if row is None or row.learner_id != learner_id:
-                raise ValueError(f"no hypothesis {hypothesis_id} for this learner")
-            current = narrow(HypothesisStatus, row.status)
-            if not can_move(current, status):
-                raise ValueError(f"a hypothesis cannot move from {current} to {status}")
-            await _require_citations(session, learner_id, evidence_ids)
-            row.status = status
-            row.evidence_ids = list(dict.fromkeys([*row.evidence_ids, *evidence_ids]))
-            row.last_evidence_at = now
-            if status in CLOSED_HYPOTHESES:
-                row.closed_at = now
-            await session.flush()
-            return Hypothesis.model_validate(row)
-
-    async def open_hypotheses(self, learner_id: int) -> list[Hypothesis]:
-        async with session_scope(self._sessions) as session:
-            rows = await session.scalars(
-                select(HypothesisRow)
-                .where(HypothesisRow.learner_id == learner_id, HypothesisRow.status.in_(("open", "probing")))
-                .order_by(HypothesisRow.id)
-            )
-            return [Hypothesis.model_validate(row) for row in rows]
-
-    async def close_stale(self, now: datetime) -> int:
-        """Mark every hypothesis without new evidence for two weeks as stale; returns how many."""
-        async with session_scope(self._sessions) as session:
-            result = await session.execute(
-                update(HypothesisRow)
-                .where(
-                    HypothesisRow.status.in_(("open", "probing")),
-                    HypothesisRow.last_evidence_at <= now - STALE_AFTER,
-                )
-                .values(status="stale", closed_at=now)
-            )
-            return int(narrow(CursorResult[Any], result).rowcount or 0)
-
-    # -- dossier -------------------------------------------------------------------
-
-    async def latest_dossier(self, learner_id: int) -> Dossier | None:
-        async with session_scope(self._sessions) as session:
-            payload = await session.scalar(
-                select(DossierRow.payload)
-                .where(DossierRow.learner_id == learner_id)
-                .order_by(DossierRow.id.desc())
-                .limit(1)
-            )
-            return None if payload is None else Dossier.model_validate(payload)
-
-    async def save_dossier(self, dossier: Dossier) -> None:
-        async with session_scope(self._sessions) as session:
-            session.add(
-                DossierRow(
-                    learner_id=dossier.learner_id,
-                    until_entry_id=dossier.until_entry_id,
-                    payload=dossier.model_dump(mode="json"),
-                )
-            )
-
-
-async def _observations(
-    session: AsyncSession, learner_id: int, expectation: Expectation, since: datetime, until: datetime
-) -> list[Observation]:
-    """The learner's graded answers on the expectation's topic or item in [since, until)."""
-    statement = (
-        select(EvidenceRow.kind, EvidenceRow.payload, ErrorRow.error_type)
-        .outerjoin(ErrorRow, ErrorRow.id == EvidenceRow.error_id)
-        .where(
-            EvidenceRow.learner_id == learner_id,
-            EvidenceRow.kind.in_(("quiz_answer", "translation_sentence", "exam_answer", "probe")),
-            EvidenceRow.cancelled_at.is_(None),
-            EvidenceRow.occurred_at >= since,
-            EvidenceRow.occurred_at < until,
-        )
-    )
-    if expectation.item_id is not None:
-        statement = statement.where(EvidenceRow.item_id == expectation.item_id)
-    else:
-        statement = statement.where(EvidenceRow.topic_id == expectation.topic_id)
-    observations: list[Observation] = []
-    for kind, payload, error_type in await session.execute(statement):
-        if kind == "translation_sentence":
-            if payload.get("verdict") == "missing":
-                continue
-            correct = payload.get("verdict") == "correct"
-        else:
-            correct = bool(payload.get("is_correct"))
-        observations.append(Observation(correct=correct, error_type=error_type or payload.get("error_type")))
-    return observations
-
-
-class MaintenanceRepo:
-    """One-off repairs run from `python -m english_agent.storage`; every method is safe to rerun."""
-
-    def __init__(self, sessions: SessionFactory, scheduler: ReviewScheduler) -> None:
-        self._sessions = sessions
-        self._scheduler = scheduler
-
-    async def link_polls_to_items(self) -> int:
-        """Point polls sent before items existed at their lesson's core item; returns how many were linked."""
-        statement = (
-            update(QuizPollRow)
-            .where(
-                QuizPollRow.item_id.is_(None),
-                QuizPollRow.delivery_id == PracticeDeliveryRow.id,
-                PracticeDeliveryRow.lesson_id == LessonRow.id,
-                ItemRow.key == LessonRow.topic_id + f":{CORE_SLUG}",
-            )
-            .values(item_id=ItemRow.id)
-        )
-        async with session_scope(self._sessions) as session:
-            return int(narrow(CursorResult[Any], await session.execute(statement)).rowcount or 0)
-
-    async def replay_reviews(self) -> int:
-        """Rate every stored quiz answer and graded translation that has no review log yet, oldest first."""
-        events: list[tuple[datetime, int, int, int, str, str, dict[str, Any]]] = []
-        async with session_scope(self._sessions) as session:
-            answers = (
-                await session.execute(
-                    select(QuizAnswerRow, QuizPollRow.item_id)
-                    .join(QuizPollRow, QuizPollRow.id == QuizAnswerRow.poll_id)
-                    .where(QuizPollRow.item_id.is_not(None))
-                )
-            ).all()
-            for quiz_answer, poll_item_id in answers:
-                assert poll_item_id is not None  # filtered by the query
-                rating = quiz_rating(quiz_answer.is_correct)
-                ref = f"quiz_answer:{quiz_answer.id}"
-                quiz_payload: dict[str, Any] = {"poll_id": quiz_answer.poll_id}
-                events.append(
-                    (quiz_answer.answered_at, quiz_answer.learner_id, poll_item_id, rating, "quiz", ref, quiz_payload)
-                )
-            graded = (
-                await session.execute(
-                    select(TranslationAnswerRow, LessonRow.topic_id)
-                    .join(PracticeDeliveryRow, PracticeDeliveryRow.id == TranslationAnswerRow.delivery_id)
-                    .join(LessonRow, LessonRow.id == PracticeDeliveryRow.lesson_id)
-                    .where(TranslationAnswerRow.status == "graded", TranslationAnswerRow.grade.is_not(None))
-                )
-            ).all()
-            for answer, topic_id in graded:
-                item = await _core_item(session, topic_id)
-                if item is None or answer.graded_at is None:
-                    continue
-                for sentence in TranslationGrade.model_validate(answer.grade).sentences:
-                    sentence_rating = translation_rating(sentence.verdict)
-                    if sentence_rating is None:
-                        continue
-                    ref = f"translation_answer:{answer.id}:{sentence.n}"
-                    verdict: dict[str, Any] = {"verdict": sentence.verdict}
-                    events.append(
-                        (answer.graded_at, answer.learner_id, item.id, sentence_rating, "translation", ref, verdict)
-                    )
-
-            applied = 0
-            for at, learner_id, item_id, rating, source, source_ref, payload in sorted(events, key=lambda e: e[0]):
-                _, is_new = await _review_card(
-                    session,
-                    self._scheduler,
-                    learner_id=learner_id,
-                    item_id=item_id,
-                    rating=rating,
-                    at=at,
-                    source=source,
-                    source_ref=source_ref,
-                    payload=payload,
-                )
-                applied += is_new
-            return applied
-
 
 class PracticeRepo:
     """The quiz and the translation task sent after each lesson, and the learner's answers to them."""
@@ -2487,7 +2374,8 @@ class PracticeRepo:
             await _add_evidence(
                 session,
                 learner_id=learner.id,
-                kind="quiz_answer",
+                # A probe's answer is evidence of its own kind: it is what moves a hypothesis.
+                kind="probe" if await _asked_as_probe(session, poll) else "quiz_answer",
                 source_ref=f"quiz_answer:{answer_id}",
                 occurred_at=now,
                 lesson_topic_id=await _delivery_topic(session, poll.delivery_id),
@@ -2523,11 +2411,27 @@ class PracticeRepo:
             if delivery.completed_at is not None or len(answered) < delivery.item_count:
                 return QuizResult(learner_id=learner.id, is_correct=is_correct, completed=False)
             delivery.completed_at = now
+            # The evening translation is promised only while it can still come: the day sent a step (a
+            # day of reviews or an exam is a "skipped" row), it is still that day for the learner, and
+            # the task has not gone out already (a quiz finished late).
+            day = (
+                await session.execute(
+                    select(LessonRow.status, LessonRow.lesson_date).where(LessonRow.id == delivery.lesson_id)
+                )
+            ).one()
+            translation = await session.scalar(
+                select(PracticeDeliveryRow.id).where(
+                    PracticeDeliveryRow.lesson_id == delivery.lesson_id, PracticeDeliveryRow.kind == "translation"
+                )
+            )
+            still_today = day.lesson_date == local_today(learner.timezone, now)
             return QuizResult(
                 learner_id=learner.id,
                 is_correct=is_correct,
                 completed=True,
                 results=[(QuizQuestion.model_validate(payload), correct) for payload, correct in answered],
+                translation_follows=day.status == "sent" and translation is None and still_today,
+                day=day.lesson_date,
             )
 
     async def open_translation(self, telegram_chat_id: str) -> OpenTranslationTask | None:
@@ -2665,6 +2569,58 @@ class PracticeRepo:
                 for sentence in block.sentences:
                     history.sentences.setdefault(sentence.item_key, set()).add(sentence.task.ru)
         return history
+
+    async def silent_days(self, learner_id: int, before: date, *, limit: int) -> list[SilentDay]:
+        """The run of calendar days right before `before` whose practice got no answer, newest first.
+
+        The run ends at the first day that asked nothing (no lesson, a pause, an exam) or that the
+        learner answered at all: one quiz vote or a translation, right or wrong. At most `limit` days.
+        """
+        asked = (
+            select(PracticeDeliveryRow.id)
+            .where(
+                PracticeDeliveryRow.lesson_id == LessonRow.id,
+                PracticeDeliveryRow.kind.in_(("quiz", "translation")),
+                PracticeDeliveryRow.sent_at.is_not(None),
+            )
+            .exists()
+        )
+        voted = (
+            select(QuizAnswerRow.id)
+            .join(QuizPollRow, QuizPollRow.id == QuizAnswerRow.poll_id)
+            .join(PracticeDeliveryRow, PracticeDeliveryRow.id == QuizPollRow.delivery_id)
+            .where(PracticeDeliveryRow.lesson_id == LessonRow.id)
+            .exists()
+        )
+        translated = (
+            select(TranslationAnswerRow.id)
+            .join(PracticeDeliveryRow, PracticeDeliveryRow.id == TranslationAnswerRow.delivery_id)
+            .where(PracticeDeliveryRow.lesson_id == LessonRow.id)
+            .exists()
+        )
+        async with session_scope(self._sessions) as session:
+            rows = await session.execute(
+                select(
+                    LessonRow.lesson_date,
+                    LessonRow.id,
+                    LessonRow.topic_id,
+                    LessonRow.status,
+                    asked.label("asked"),
+                    or_(voted, translated).label("answered"),
+                ).where(
+                    LessonRow.learner_id == learner_id,
+                    LessonRow.lesson_date < before,
+                    LessonRow.lesson_date >= before - timedelta(days=limit),
+                )
+            )
+            days = {row.lesson_date: row for row in rows}
+        silent: list[SilentDay] = []
+        day = before - timedelta(days=1)
+        while len(silent) < limit and day in days and days[day].asked and not days[day].answered:
+            row = days[day]
+            silent.append(SilentDay(lesson_id=row.id, day=day, topic_id=row.topic_id if row.status == "sent" else None))
+            day -= timedelta(days=1)
+        return silent
 
     async def wrong_quiz_items(self, lesson_id: int) -> set[int]:
         """The items the learner answered wrong in this lesson's quiz."""

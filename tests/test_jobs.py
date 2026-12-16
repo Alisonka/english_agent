@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -11,6 +12,7 @@ import pytest
 from conftest import lesson_payload
 from english_agent.config import Settings
 from english_agent.jobs import tasks
+from english_agent.jobs.broker import BATCH_QUEUE, DELIVERY_QUEUE, INTERACTIVE_QUEUE, broker
 from english_agent.jobs.dedup import LocalDeduper, enqueue, lesson_key
 from english_agent.jobs.deps import WorkerDeps
 from english_agent.jobs.planner import plan_tick
@@ -19,7 +21,8 @@ from english_agent.models.lesson import Lesson
 from english_agent.models.practice import TranslationGrade
 from english_agent.pipeline import Runtime
 from english_agent.storage import Stores
-from fakes import FakeLearners, FakeLessons, fake_practice, fake_stores
+from english_agent.storage.graphs import GraphStorage, mentor_namespace
+from fakes import FakeLearners, FakeLessons, fake_graphs, fake_practice, fake_stores
 from telegram_fake import FakeTelegram, fake_sender
 
 DAY = date(2026, 11, 6)
@@ -41,6 +44,28 @@ async def never_grade(lesson: Lesson, text: str) -> TranslationGrade:
 
 def deps(stores: Stores, telegram: FakeTelegram | None = None, grade: Any = never_grade) -> WorkerDeps:
     return WorkerDeps(runtime(stores, telegram), LocalDeduper(), grade)
+
+
+# --- the streams -------------------------------------------------------------------------------
+
+
+def test_every_job_is_on_the_stream_of_its_kind_of_waiting() -> None:
+    streams = {name: task.labels.get("queue_name") for name, task in broker.get_all_tasks().items()}
+
+    def on(stream: str) -> set[str]:
+        return {name for name, queue in streams.items() if queue == stream}
+
+    # A learner or the clock is waiting: seconds matter, so nothing bulky shares this stream.
+    assert on(INTERACTIVE_QUEUE) == {
+        "schedule_tick",
+        "grade_translation",
+        "arbitrate_dispute",
+        "answer_tutor_question",
+        "continue_exam",
+    }
+    # Thousands of sends share a minute: they must not delay the above, nor wait for a content run.
+    assert on(DELIVERY_QUEUE) == {"deliver_lesson", "deliver_practice", "weekly_digest"}
+    assert on(BATCH_QUEUE) == set(streams) - on(INTERACTIVE_QUEUE) - on(DELIVERY_QUEUE)  # none without a stream
 
 
 # --- the tick's plan ---------------------------------------------------------------------------
@@ -205,6 +230,18 @@ async def test_the_tick_gives_up_abandoned_gradings_and_closes_past_days(monkeyp
     assert all(name != "grade_translation" for name, *_ in enqueued)
 
 
+async def test_the_plan_has_the_digest_of_a_sunday_evening() -> None:
+    stores, learners, _ = fake_stores()
+    learner = learners.started("42", DAY)
+    sunday = DAY + timedelta(days=2)
+    evening = datetime.combine(sunday, time(20, 5), tzinfo=MSK)
+
+    assert sunday.weekday() == 6 and (await plan_tick(runtime(stores), at(20, 5))).digests == []  # a Friday
+    assert (await plan_tick(runtime(stores), evening)).digests == [(learner.id, sunday)]
+    assert await stores.learners.claim_digest(learner.id, sunday)
+    assert (await plan_tick(runtime(stores), evening)).digests == []  # claimed: the tick does not offer it again
+
+
 async def test_plan_enqueues_the_mentor_in_the_evening_window_when_it_is_on() -> None:
     stores, learners, _ = fake_stores()
     learner = learners.started("42", DAY)
@@ -214,3 +251,27 @@ async def test_plan_enqueues_the_mentor_in_the_evening_window_when_it_is_on() ->
     assert (await plan_tick(mentor, at(21, 5))).mentor == [(learner.id, DAY + timedelta(days=1))]
     assert (await plan_tick(mentor, at(21, 15))).mentor == []  # the window is over: the morning's fallback plans
     assert (await plan_tick(runtime(stores), at(21, 5))).mentor == []  # MENTOR_MODE=off
+
+
+@pytest.mark.parametrize("forgotten", [True, False])
+async def test_what_a_job_saves_after_its_learner_used_forget_is_erased(
+    monkeypatch: pytest.MonkeyPatch, forgotten: bool
+) -> None:
+    stores, learners, _ = fake_stores()
+    learner = learners.started("42", DAY)
+    worker = deps(stores)
+    graphs = fake_graphs()
+    worker.runtime = replace(worker.runtime, graphs=graphs)
+
+    def slow_tutor(settings: Any, stores: Any, sender: Any, client: Any, graphs: GraphStorage) -> Any:
+        async def tutor(learner_id: int, text: str) -> None:
+            if forgotten:
+                await learners.erase("42")  # confirmed while the model was still writing
+            await graphs.store.aput(mentor_namespace(learner_id, "journal"), "0000000001", {"words": text})
+
+        return tutor
+
+    monkeypatch.setattr(tasks, "make_tutor", slow_tutor)
+    await tasks.answer_tutor_question.original_func(learner.id, "Почему there are?", deps=worker)
+
+    assert len(await graphs.store.asearch(mentor_namespace(learner.id))) == (0 if forgotten else 1)

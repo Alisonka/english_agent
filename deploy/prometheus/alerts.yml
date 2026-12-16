@@ -1,0 +1,114 @@
+# What must reach a human, evaluated outside the application: these fire even when the bot and
+# the workers cannot send their own alerts. Alertmanager delivers them to ADMIN_CHAT_ID.
+# Checked by alerts_test.yml (see the README, "Operations").
+groups:
+  - name: english-agent
+    rules:
+      - alert: ProcessDown
+        # A replica that stopped answering, or a service with no replica left (its series vanish).
+        expr: |
+          up{job="english-agent"} == 0
+          or absent(up{job="english-agent", service="bot"})
+          or absent(up{job="english-agent", service="worker"})
+          or absent(up{job="english-agent", service="worker-delivery"})
+          or absent(up{job="english-agent", service="worker-interactive"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.service }} is down"
+          description: "No /metrics answer from {{ $labels.service }} for 5 minutes."
+
+      - alert: SchedulerStalled
+        # The minute tick drives every lesson; `or vector(0)` covers a tick that never ran at all.
+        expr: (sum(increase(english_agent_jobs_total{task="schedule_tick", outcome="ok"}[5m])) or vector(0)) < 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No schedule_tick finished for 10 minutes"
+          description: "Lessons and practice are not going out: check the scheduler and worker-interactive."
+
+      - alert: InteractiveJobsWaiting
+        # A learner is waiting for a grade or an answer; the tick shares the stream.
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(english_agent_job_wait_seconds_bucket{queue="english_agent:interactive"}[5m]))
+          ) > 30
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Interactive jobs wait {{ $value | humanizeDuration }} for a worker"
+          description: "Scale worker-interactive, or look for jobs that hold its slots."
+
+      - alert: DeliveryBacklog
+        # A wave of 2000 quizzes drains in about ten minutes; half an hour of waiting is a stuck stream.
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(english_agent_job_wait_seconds_bucket{queue="english_agent:delivery"}[10m]))
+          ) > 1800
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Lessons and practice wait {{ $value | humanizeDuration }} for a worker"
+          description: "Scale worker-delivery, or check Telegram's flood control."
+
+      - alert: JobsFailing
+        expr: sum by (task) (increase(english_agent_jobs_total{outcome="error"}[15m])) > 5
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.task }} failed {{ $value | printf \"%.0f\" }} times in 15 minutes"
+
+      - alert: LessonsNotWritten
+        # final="true": the topic could not be written, so the learner got reviews (or nothing) instead.
+        expr: sum(increase(english_agent_lessons_failed_total{final="true"}[1h])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} learner day(s) without the planned step in the last hour: a topic could not be written"
+
+      - alert: ClaudeErrors
+        expr: sum(increase(english_agent_llm_errors_total[15m])) > 20
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} Claude API calls failed after their retries in 15 minutes"
+
+      - alert: ClaudeSpendHigh
+        # About 1.25x the expected spend of 2000 active learners (~$0.06 a learner a day); set it to your scale.
+        expr: sum(increase(english_agent_llm_cost_usd_total[1d])) > 150
+        labels:
+          severity: warning
+        annotations:
+          summary: "Claude API spend is ${{ $value | printf \"%.0f\" }} over the last 24 hours"
+
+      - alert: ClaudeBudgetReached
+        # LLM_DAILY_BUDGET_USD: background work stops at 80 % of it, what learners wait for at 100 %.
+        expr: sum by (scope) (increase(english_agent_llm_budget_refusals_total[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The day's model budget is reached: {{ $labels.scope }} model calls are refused"
+          description: "Until midnight UTC topics are not written and the rules plan the days; raise LLM_DAILY_BUDGET_USD if the spend is expected."
+
+      - alert: TelegramFloodControl
+        expr: sum(increase(english_agent_telegram_retry_after_seconds_total[10m])) > 120
+        labels:
+          severity: warning
+        annotations:
+          summary: "Telegram answered 429 for {{ $value | printf \"%.0f\" }} s of waiting in 10 minutes"
+          description: "Sends are over Telegram's limits: lower TELEGRAM_GLOBAL_RATE_PER_SECOND."
+
+      - alert: MentorMostlyFallingBack
+        # Sessions that ended without a plan (the deterministic policy planned the day instead).
+        expr: |
+          sum(increase(english_agent_mentor_sessions_total{outcome="fallback"}[1d]))
+            / sum(increase(english_agent_mentor_sessions_total{outcome=~"fallback|committed|shadow"}[1d])) > 0.3
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the Mentor's sessions ended without a plan"

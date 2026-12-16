@@ -5,6 +5,9 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.memory import InMemoryStore
+
 from english_agent.llm import AssistantTurn
 from english_agent.models.cefr import Cefr
 from english_agent.models.content_order import ContentBrief, ContentOrder, OrderStatus
@@ -12,16 +15,18 @@ from english_agent.models.exam import ExamAnswer, ExamKind, ExamRecord, ExamRepo
 from english_agent.models.exercise import BankExercise
 from english_agent.models.knowledge import LearnerAbility, QuestionStat
 from english_agent.models.lesson import Lesson
-from english_agent.models.plan import DayPlan, DayPlanRecord
+from english_agent.models.plan import PRACTICE_DAYS, DayPlan, DayPlanRecord
 from english_agent.models.practice import QuizQuestion, TranslationGrade
 from english_agent.models.profile import LearnerProfile
 from english_agent.models.run import RunReport
-from english_agent.models.schedule import LearnerSchedule
+from english_agent.models.schedule import LearnerSchedule, local_today
 from english_agent.models.storage import (
     AskedHistory,
     CardMemory,
     CardRecord,
     ClaimOutcome,
+    DayAnswers,
+    DeliveredDay,
     ErrorRecord,
     EvidenceRecord,
     GradingInput,
@@ -46,12 +51,14 @@ from english_agent.models.storage import (
     QuizPollRecord,
     QuizResult,
     SentStep,
+    SilentDay,
     TranslationAnswerRecord,
 )
 from english_agent.models.topic import LessonStep, TopicContent
 from english_agent.research.models import PageContent, SearchHit
 from english_agent.research.sites import Site
 from english_agent.research.tools import rank_urls
+from english_agent.storage.graphs import GraphStorage
 from english_agent.storage.repositories import LessonAlreadySentError, Stores, _taught_columns
 from english_agent.versions import SCHEMA_VERSIONS
 
@@ -167,6 +174,16 @@ class FakeLearners:
     async def set_interests(self, telegram_chat_id: str, interests: list[str]) -> LearnerRecord | None:
         return self._change(telegram_chat_id, interests=interests)
 
+    async def erase(self, telegram_chat_id: str) -> bool:
+        return self.by_chat.pop(telegram_chat_id, None) is not None
+
+    async def claim_digest(self, learner_id: int, sunday: date) -> bool:
+        learner = await self.get_by_id(learner_id)
+        if learner is None or (learner.digest_sent_on is not None and learner.digest_sent_on >= sunday):
+            return False
+        self._change(learner.telegram_chat_id, digest_sent_on=sunday)
+        return True
+
     def started(self, telegram_chat_id: str, on: date, cefr: Cefr = "A2", **changes: Any) -> LearnerRecord:
         """Test helper: a learner whose course started on `on`."""
         self.create(telegram_chat_id, cefr)
@@ -181,9 +198,6 @@ class FakeLessons:
 
     async def get(self, learner_id: int, day: date) -> LessonRecord | None:
         return self.rows.get((learner_id, day))
-
-    async def sent_on(self, learner_id: int, day: date) -> bool:
-        return self.is_sent(learner_id, day)
 
     def is_sent(self, learner_id: int, day: date) -> bool:
         row = self.rows.get((learner_id, day))
@@ -227,12 +241,24 @@ class FakeLessons:
             message_ids=[],
         )
 
-    async def list_sent(self) -> list[LessonRecord]:
-        sent = (record for record in self.rows.values() if record.status == "sent")
-        return sorted(sent, key=lambda record: (record.lesson_date, record.id))
-
-    async def statuses(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonStatus]:
-        return {key: self.rows[key].status for key in keys if key in self.rows}
+    async def record_practice_day(
+        self, learner_id: int, day: date, *, day_type: str, cefr: Cefr, curriculum_version: int | None
+    ) -> LessonRecord:
+        if (learner_id, day) in self.rows:
+            return self.rows[(learner_id, day)]
+        return self._save(
+            learner_id,
+            day,
+            topic_id=day_type,
+            cefr=cefr,
+            curriculum_version=curriculum_version,
+            status="skipped",
+            payload=None,
+            payload_kind="lesson",
+            schema_version=SCHEMA_VERSIONS["lesson"],
+            error=None,
+            message_ids=[],
+        )
 
     async def states(self, keys: list[tuple[int, date]]) -> dict[tuple[int, date], LessonState]:
         return {
@@ -331,13 +357,6 @@ class FakeLessons:
             self._set(row.id, status="skipped", claimed_at=None)
         return len(stale)
 
-    async def sent_topic_ids(self, learner_id: int, cefr: Cefr) -> set[str]:
-        return {
-            r.topic_id
-            for (lid, _), r in self.rows.items()
-            if lid == learner_id and r.cefr == cefr and r.status == "sent"
-        }
-
     async def sent_steps(self, learner_id: int, cefr: Cefr) -> list[SentStep]:
         sent = [r for (lid, _), r in self.rows.items() if lid == learner_id and r.cefr == cefr and r.status == "sent"]
         sent.sort(key=lambda r: (r.lesson_date, r.id))
@@ -354,6 +373,16 @@ class FakeLessons:
             )
             for r in sent
         ]
+
+    async def delivered_days(self, learner_id: int, before: date, *, limit: int = 14) -> list[DeliveredDay]:
+        days = [
+            DeliveredDay(day=day, kind="step" if r.status == "sent" else r.topic_id)
+            for (lid, day), r in sorted(self.rows.items())
+            if lid == learner_id
+            and day < before
+            and (r.status == "sent" or (r.status == "skipped" and r.topic_id in PRACTICE_DAYS))
+        ]
+        return days[-limit:]
 
     async def taught_step(self, learner_id: int, item_key: str) -> LessonRecord | None:
         topic_id, _, slug = item_key.partition(":")
@@ -471,8 +500,12 @@ class FakeContents:
             run=run,
         )
 
-    async def fail(self, content_id: int, reason: str, *, run: RunReport | None = None) -> LessonContentRecord:
-        return self._update(content_id, status="failed", error=reason, run=run)
+    async def fail(
+        self, content_id: int, reason: str, *, run: RunReport | None = None, attempted: bool = True
+    ) -> LessonContentRecord:
+        row = next(r for r in self.rows.values() if r.id == content_id)
+        attempts = row.attempts if attempted else max(row.attempts - 1, 0)
+        return self._update(content_id, status="failed", error=reason, run=run, attempts=attempts)
 
     async def get(self, content_id: int) -> LessonContentRecord | None:
         return next((row for row in self.rows.values() if row.id == content_id), None)
@@ -733,12 +766,36 @@ class FakePractice:
         if delivery.completed_at is not None or len(answered) < delivery.item_count:
             return QuizResult(learner_id=learner.id, is_correct=is_correct, completed=False)
         self.deliveries[delivery.id] = delivery.model_copy(update={"completed_at": datetime.now(UTC)})
+        day = next((row for row in self._lessons.rows.values() if row.id == delivery.lesson_id), None)
+        translated = any(
+            d.lesson_id == delivery.lesson_id and d.kind == "translation" for d in self.deliveries.values()
+        )
+        still_today = day is not None and day.lesson_date == local_today(learner.timezone, datetime.now(UTC))
         return QuizResult(
             learner_id=learner.id,
             is_correct=is_correct,
             completed=True,
             results=[(p.question, self.poll_answers[(p.id, telegram_chat_id)]) for p in answered],
+            translation_follows=day is not None and day.status == "sent" and not translated and still_today,
+            day=day.lesson_date if day is not None else None,
         )
+
+    async def silent_days(self, learner_id: int, before: date, *, limit: int) -> list[SilentDay]:
+        learner = await self._learners.get_by_id(learner_id)
+        chat_id = learner.telegram_chat_id if learner is not None else ""
+        silent: list[SilentDay] = []
+        day = before - timedelta(days=1)
+        while len(silent) < limit:
+            row = self._lessons.rows.get((learner_id, day))
+            sent = [d for d in self.deliveries.values() if row is not None and d.lesson_id == row.id and d.sent_at]
+            asked = {d.id for d in sent if d.kind in ("quiz", "translation")}
+            voted = any(p.delivery_id in asked and (p.id, chat_id) in self.poll_answers for p in self.polls.values())
+            translated = any(a.delivery_id in asked for a in self.translation_answers.values())
+            if row is None or not asked or voted or translated:
+                break
+            silent.append(SilentDay(lesson_id=row.id, day=day, topic_id=row.topic_id if row.status == "sent" else None))
+            day -= timedelta(days=1)
+        return silent
 
     async def asked(self, learner_id: int, since: datetime) -> AskedHistory:
         learner_of = {row.id: row.learner_id for row in self._lessons.rows.values()}
@@ -900,9 +957,9 @@ class FakeEvidence:
         topic_id: str | None,
         payload: dict[str, Any],
         at: datetime,
-    ) -> None:
+    ) -> bool:
         if any(r.source_ref == source_ref for r in self.records):
-            return
+            return False
         self.records.append(
             EvidenceRecord.model_validate(
                 {
@@ -919,6 +976,23 @@ class FakeEvidence:
                 }
             )
         )
+        return True
+
+    async def daily_answers(self, learner_id: int, timezone: str, since: datetime) -> list[DayAnswers]:
+        days: dict[date, list[bool]] = {}
+        for row in self.records:
+            graded = row.kind in ("quiz_answer", "translation_sentence", "exam_answer", "probe")
+            if row.learner_id != learner_id or not graded or row.cancelled_at is not None or row.occurred_at < since:
+                continue
+            if row.payload.get("verdict") == "missing":
+                continue
+            right = row.payload.get("is_correct") is True or row.payload.get("verdict") == "correct"
+            days.setdefault(local_today(timezone, row.occurred_at), []).append(right)
+        return [DayAnswers(day=day, answers=len(marks), correct=sum(marks)) for day, marks in sorted(days.items())]
+
+    async def of_kind(self, learner_id: int, kind: str, since: datetime) -> list[EvidenceRecord]:
+        mine = [r for r in self.records if r.learner_id == learner_id and r.kind == kind and r.occurred_at >= since]
+        return sorted((r for r in mine if r.cancelled_at is None), key=lambda r: (r.occurred_at, r.id))
 
     async def topic_answers(self, learner_id: int, topic_ids: list[str]) -> dict[str, tuple[int, int]]:
         counts: dict[str, tuple[int, int]] = {}
@@ -1045,8 +1119,16 @@ class FakeExams:
         )
 
     async def last_exam_on(self, learner_id: int) -> date | None:
-        days = [e.plan_date for e in self.exams.values() if e.learner_id == learner_id]
+        days = [e.plan_date for e in self.exams.values() if e.learner_id == learner_id and e.kind == "exam"]
         return max(days) if days else None
+
+    async def of_day(self, learner_id: int, day: date) -> ExamRecord | None:
+        mine = (e for e in self.exams.values() if e.learner_id == learner_id and e.kind == "exam")
+        return next((e for e in mine if e.plan_date == day), None)
+
+    async def examined_topics(self, learner_id: int) -> set[str]:
+        exams = [e for e in self.exams.values() if e.learner_id == learner_id and e.kind == "exam"]
+        return {topic for exam in exams for topic in exam.topic_ids}
 
 
 class FakeKnowledge:
@@ -1097,6 +1179,11 @@ class FakePlans:
         )
         return True
 
+    async def record_trajectory(self, learner_id: int, day: date, trajectory: list[dict[str, Any]]) -> None:
+        current = self.records.get((learner_id, day))
+        if current is not None and current.state in ("pending", "running"):
+            self.records[(learner_id, day)] = current.model_copy(update={"trajectory": trajectory})
+
     async def commit(
         self, plan: DayPlan, *, trajectory: list[dict[str, Any]] | None = None, now: datetime
     ) -> DayPlanRecord:
@@ -1110,7 +1197,7 @@ class FakePlans:
             plan_date=plan.plan_date,
             state="committed" if plan.source == "agent" else "fallback",
             plan=plan,
-            trajectory=trajectory,
+            trajectory=trajectory if trajectory is not None else (current.trajectory if current else None),
             created_at=now,
             committed_at=now,
         )
@@ -1156,6 +1243,11 @@ def fake_contents(stores: Stores) -> FakeContents:
 def fake_profiles(stores: Stores) -> FakeProfiles:
     assert isinstance(stores.profiles, FakeProfiles)
     return stores.profiles
+
+
+def fake_graphs(saver: InMemorySaver | None = None) -> GraphStorage:
+    """Graph storage in memory; pass the saver to look at what was saved."""
+    return GraphStorage(InMemorySaver() if saver is None else saver, InMemoryStore())
 
 
 class ScriptedLLM:

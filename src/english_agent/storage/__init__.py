@@ -1,6 +1,7 @@
 """PostgreSQL storage: SQLAlchemy 2.0 mappings, Alembic migrations (`migrations/`) and repositories."""
 
 from english_agent.storage.db import SessionFactory, make_engine, make_session_factory, session_scope
+from english_agent.storage.memory import MentorMemoryRepo
 from english_agent.storage.repositories import (
     CardRepo,
     CardStore,
@@ -23,8 +24,6 @@ from english_agent.storage.repositories import (
     LessonContentStore,
     LessonRepo,
     LessonStore,
-    MaintenanceRepo,
-    MentorMemoryRepo,
     OrderStore,
     PlanRepo,
     PlanStore,
@@ -59,7 +58,6 @@ __all__ = [
     "LessonContentStore",
     "LessonRepo",
     "LessonStore",
-    "MaintenanceRepo",
     "MentorMemoryRepo",
     "OrderStore",
     "PlanRepo",

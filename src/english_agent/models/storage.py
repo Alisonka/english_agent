@@ -55,6 +55,7 @@ class LearnerRecord(BaseModel):
     deactivated_reason: str | None = None  # "blocked" | "course_finished"
     goal: LearnerGoal | None = None  # None until the learner picks one
     interests: list[str] = Field(default_factory=list, max_length=MAX_INTERESTS)
+    digest_sent_on: date | None = None  # the Sunday whose weekly digest was claimed
 
     @property
     def schedule(self) -> LearnerSchedule:
@@ -227,7 +228,7 @@ class ErrorRecord(BaseModel):
 
 
 EvidenceKind = Literal[
-    "quiz_answer", "translation_sentence", "exam_answer", "probe", "tutor_question", "missed_day", "dispute"
+    "quiz_answer", "translation_sentence", "exam_answer", "probe", "tutor_question", "missed_day", "dispute", "feedback"
 ]
 
 
@@ -397,6 +398,29 @@ class QuizPollRecord(BaseModel):
     created_at: datetime
 
 
+class SilentDay(BaseModel):
+    """A day whose practice went out and got no answer at all (`PracticeStore.silent_days`)."""
+
+    lesson_id: int
+    day: date
+    topic_id: str | None  # None for a day without a step
+
+
+class DayAnswers(BaseModel):
+    """One local day of a learner's graded answers (`EvidenceStore.daily_answers`)."""
+
+    day: date
+    answers: int
+    correct: int
+
+
+class DeliveredDay(BaseModel):
+    """A day on which the learner was sent something (`LessonStore.delivered_days`)."""
+
+    day: date
+    kind: str  # "step", or the day type of a day without one (`models.plan.PRACTICE_DAYS`)
+
+
 class QuizResult(BaseModel):
     """What answering one poll changed; `results` is filled once every poll of the quiz is answered."""
 
@@ -404,6 +428,8 @@ class QuizResult(BaseModel):
     is_correct: bool
     completed: bool
     results: list[tuple[QuizQuestion, bool]] = Field(default_factory=list)
+    translation_follows: bool = True  # False for the quiz of a day without a step: no translation task comes
+    day: date | None = None  # the day whose quiz was finished; None until it is
 
 
 class TranslationAnswerRecord(BaseModel):

@@ -11,6 +11,7 @@ The simulator answers by the same kind of model the agent leans on, so its numbe
 agent: they compare versions, they do not promise anything about people.
 
     uv run python -m english_agent.simulator --learners 200 --days 30 --seed 1
+    uv run python -m english_agent.mentor_eval simulate --max-cost 10   # the Mentor beside the rules
 """
 
 from __future__ import annotations

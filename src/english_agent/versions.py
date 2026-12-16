@@ -38,21 +38,29 @@ SCHEMA_VERSIONS: dict[str, int] = {
     # The Critic (models/review.py) and the content run report (models/run.py).
     "step_review": 1,
     "summary_review": 1,
-    "content_run": 1,
+    "content_run": 2,  # v2: resumed
+    # A content run's saved progress (session_runner.py `_RunState`), in LangGraph's checkpoint tables.
+    # Bumping it drops the progress of unfinished runs: their next attempt starts over.
+    "content_run_state": 1,
+    # A learner's /ask conversation of the day (interlocutor.py `_Dialogue`), in the same tables.
+    "tutor_dialogue": 1,
     # Storage records (models/storage.py); the table shapes themselves are versioned by Alembic.
-    "learner_record": 3,  # v2: schedule (timezone, send times, quiz delay), started_on, is_active, paused_at;
-    # v3: goal, interests
+    "learner_record": 4,  # v2: schedule (timezone, send times, quiz delay), started_on, is_active, paused_at;
+    # v3: goal, interests; v4: digest_sent_on
     "learner_schedule": 1,
     "lesson_record": 4,  # v2: content_id; v3: status/claim/attempts; v4: step columns + payload_kind
     "lesson_content_record": 3,  # v2: payload_kind (lesson | topic); v3: run (the generation report)
     "item_record": 1,
     "error_record": 2,  # v2: cancelled_at (overturned by the Arbiter)
-    "evidence_record": 2,  # one learner event that agent decisions cite; v2: payload question_key and elo
+    # One learner event that agent decisions cite; v2: payload question_key and elo;
+    # v3: a missed_day's payload (day, streak: the run of unanswered days it ends).
+    # v4: the feedback kind (about a quiz or a step, the learner's word, lesson_id, the step's item_key).
+    "evidence_record": 4,
     # Mastery estimates (models/knowledge.py, english_agent/knowledge.py).
     "learner_ability": 1,
     "question_stat": 1,
     # The day plan (models/plan.py) and its stored record.
-    "day_plan": 1,
+    "day_plan": 2,  # v2: practice.target_success removed (nothing executed it)
     # A remedial or contrast lesson the Mentor ordered (models/content_order.py).
     "content_brief": 1,
     "content_order": 1,
@@ -65,9 +73,10 @@ SCHEMA_VERSIONS: dict[str, int] = {
     "day_plan_record": 1,
     "topic_mark": 1,  # storage/orm.py TopicMarkRow: a topic credited by placement or confirmed by an exam
     # The Mentor's memory (models/mentor.py): journal with checkable expectations, hypotheses, dossier.
-    "journal_entry": 1,
-    "hypothesis": 1,
-    "dossier": 1,
+    # v2: documents of LangGraph's store (storage/memory.py) with ids counted per learner.
+    "journal_entry": 2,
+    "hypothesis": 2,
+    "dossier": 2,
     "card_record": 2,  # v2: last_reviewed_at, reviews
     "review_log_record": 3,  # v2: source_ref; v3: payload.before (the card before the rating)
     "practice_delivery_record": 2,  # v2: payload (the day's assembled practice set)

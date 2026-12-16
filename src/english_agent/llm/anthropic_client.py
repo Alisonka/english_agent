@@ -17,10 +17,19 @@ SDK retries 408/409/429/5xx/overloaded and connection errors `LLM_MAX_RETRIES`
 times with backoff. What still fails is raised as `LLMUnavailable` (retry the
 job later) or `LLMRejected` (do not). A per-event-loop semaphore keeps at most
 `LLM_MAX_CONCURRENCY` requests of the process in flight, so a burst of lessons
-or grades queues here instead of tripping the account's rate limit. Top-level
-prompt caching marks the last block of every request, so the research loop,
-which resends the whole transcript (fetched pages included) on every step,
-reads the earlier steps from the cache.
+or grades queues here instead of tripping the account's rate limit. With
+`LLM_DAILY_BUDGET_USD` set, a call is refused (`LLMBudgetExceeded`, an
+`LLMUnavailable`) once the day's spend of all processes reaches this
+process's share of it (`llm/spend.py`).
+
+Prompt caching has two breakpoints. The system prompt carries an explicit one:
+tools and system are the same for every call of a stage, so a grade, a review
+or a Mentor session reads them from the cache another learner's call wrote.
+A request that continues a conversation (a tool loop's next step, a retry with
+feedback) also gets the top-level automatic breakpoint on its last block, so
+the transcript it resends (fetched pages included) is read from the cache. A
+first request ends in text no later request repeats: marking it would pay the
+cache-write price for nothing.
 """
 
 from __future__ import annotations
@@ -35,12 +44,15 @@ import anthropic
 from anthropic import AsyncAnthropic
 
 from english_agent.config import Settings
-from english_agent.llm.base import AssistantTurn, LLMRejected, LLMUnavailable, ToolCall, Usage
+from english_agent.llm import spend
+from english_agent.llm.base import AssistantTurn, LLMRejected, LLMStopped, LLMUnavailable, ToolCall, Usage
 from english_agent.llm.pricing import estimate_cost_usd
 from english_agent.metrics import LLM_COST, LLM_ERRORS, LLM_TOKENS
-from english_agent.tracing import get_tracer, record_model_output
+from english_agent.tracing import get_tracer, record_model_input, record_model_output
+from english_agent.versions import fingerprint_text
 
 _CONNECT_TIMEOUT_SECONDS = 10.0
+_UNUSABLE_STOP_REASONS = frozenset({"max_tokens", "refusal"})  # a cut-off tool call must never be executed
 _GATES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 
 
@@ -94,6 +106,14 @@ def to_anthropic_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dic
     return system, out
 
 
+_EPHEMERAL = {"type": "ephemeral"}  # the 5-minute cache: calls of one stage come in bursts
+
+
+def cached_system(system: str) -> list[dict[str, Any]]:
+    """The system prompt as a block that ends the cached shared prefix (tools render before it)."""
+    return [{"type": "text", "text": system, "cache_control": _EPHEMERAL}]
+
+
 def to_anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
@@ -107,7 +127,14 @@ def to_anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 # Models that answer a forced `tool_choice` ("any" / "tool") with HTTP 400. They get "auto" instead;
 # the system prompt names the tool, and `submit_model` asks again if a turn comes back without it.
-_NO_FORCED_TOOL_CHOICE = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-mythos-5-1")
+_NO_FORCED_TOOL_CHOICE = (
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+)
 
 
 def supports_forced_tool_choice(model: str) -> bool:
@@ -156,29 +183,44 @@ class AnthropicLLM:
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], tool_choice: Any = "auto"
     ) -> AssistantTurn:
         system, converted = to_anthropic_messages(messages)
-        # Attributes follow OTel GenAI semantic conventions. Prompt/response *text*
-        # is intentionally omitted (size and privacy); only shapes and counts.
+        # Attributes follow the OTel GenAI semantic conventions (and what Langfuse maps from them).
+        # The answer is recorded; what was sent only with TRACE_LLM_INPUT (size and privacy).
         with get_tracer().start_as_current_span("llm.chat") as span:
+            span.set_attribute("gen_ai.operation.name", "chat")
             span.set_attribute("gen_ai.system", "anthropic")
             span.set_attribute("gen_ai.request.model", self.model)
             span.set_attribute("gen_ai.request.max_tokens", self.max_tokens)
+            budget = spend.current()
+            if budget is not None:
+                try:
+                    await budget.check()
+                except spend.LLMBudgetExceeded:
+                    span.set_attribute("error.type", "LLMBudgetExceeded")
+                    raise
+            if system and span.is_recording():
+                # The same fingerprint as in the stored output's provenance: groups calls by prompt version.
+                span.set_attribute("english_agent.prompt_fingerprint", fingerprint_text(system))
+            if self._settings.trace_llm_input:
+                record_model_input(span, [message for message in messages if message["role"] != "system"])
             extra: dict[str, Any] = {}
             if self.effort is not None:
                 span.set_attribute("gen_ai.request.effort", self.effort)
                 extra["output_config"] = {"effort": self.effort}
+            if system:
+                extra["system"] = cached_system(system)
+            if len(converted) > 1:  # a continued conversation: cache the transcript it resends
+                extra["cache_control"] = _EPHEMERAL
             gate = self._gate or llm_gate(self._settings)
             try:
                 async with gate:
                     response = await self._client.messages.create(  # type: ignore[call-overload]
                         model=self.model,
                         max_tokens=self.max_tokens,
-                        system=system,
                         messages=converted,
                         tools=to_anthropic_tools(tools),
                         tool_choice=to_anthropic_tool_choice(
                             tool_choice, forced_allowed=supports_forced_tool_choice(self.model)
                         ),
-                        cache_control={"type": "ephemeral"},
                         **extra,
                     )
             except anthropic.APIError as error:
@@ -210,7 +252,9 @@ class AnthropicLLM:
                 )
                 if cost is not None:
                     LLM_COST.labels(self.model).inc(cost)
-                    span.set_attribute("gen_ai.usage.cost_usd", round(cost, 6))
+                    span.set_attribute("gen_ai.usage.cost", round(cost, 6))  # USD
+                    if budget is not None:
+                        await budget.add(cost)
                 reported = Usage(
                     input_tokens=usage.input_tokens,
                     output_tokens=usage.output_tokens,
@@ -223,6 +267,10 @@ class AnthropicLLM:
             blocks = [json.loads(block.model_dump_json(exclude_none=True)) for block in response.content]
             turn = replace(parse_response_blocks(blocks), usage=reported)
             span.set_attribute("gen_ai.response.tool_calls", len(turn.tool_calls))
+            if response.stop_reason in _UNUSABLE_STOP_REASONS:
+                LLM_ERRORS.labels(f"stop_{response.stop_reason}").inc()
+                span.set_attribute("error.type", f"stop_{response.stop_reason}")
+                raise LLMStopped(f"{self.model} stopped with {response.stop_reason}", turn)
             record_model_output(
                 span,
                 turn.content,

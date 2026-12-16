@@ -1,10 +1,10 @@
-from datetime import date, time
+from datetime import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, SecretStr, field_validator  # SecretStr прячет значение при печати/логировании
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from english_agent.models.cefr import Cefr
@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     # Claude API model ids. Haiku 5.5 supports forced tool_choice (needed by the writer).
     research_model: str = "claude-haiku-5-5"
     writer_model: str = "claude-haiku-5-5"
-    llm_max_tokens: int = 8192
+    llm_max_tokens: int = 16000  # includes thinking
 
     # The Critic checks every written step and cheat sheet before a learner sees it: another model
     # than the writer, so it does not approve its own mistakes. Empty CRITIC_MODEL turns it off.
@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     mentor_mode: Literal["off", "shadow", "live"] = "off"
     mentor_model: str = "claude-opus-5-5"
     mentor_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    # events: a session only for a repeated failure, a suspected gap, a return, an open hypothesis or a
+    # quiz the learner called too hard.
+    mentor_triggers: Literal["events", "always"] = "events"
     mentor_evening_time: time = time(21, 0)  # local time; a session starts within the next 10 minutes
     mentor_max_steps: int = Field(default=12, ge=3, le=30)
     mentor_max_subagents: int = Field(default=3, ge=0, le=10)
@@ -47,7 +50,7 @@ class Settings(BaseSettings):
     content_run_max_cost_usd: float = Field(default=2.0, gt=0)
 
     cache_dir: Path = Path(".cache")
-    sitemap_ttl_days: int = 7  # сколько дней карта сайта (sitemap) считается «свежей» до повторной загрузки
+    sitemap_ttl_days: int = 7  # days a cached sitemap stays fresh
     http_timeout_seconds: float = 20.0
     http_user_agent: str = "english-agent/0.1"
 
@@ -68,9 +71,9 @@ class Settings(BaseSettings):
     telegram_global_rate_per_second: float = Field(default=25.0, gt=0)
     telegram_chat_rate_per_second: float = Field(default=1.0, gt=0)
     admin_chat_id: str = ""  # where operational alerts go; empty = alerts are only logged
-
-    # Command-line previews only (`pipeline --no-send --date`): course day 1 for picking a topic by date.
-    curriculum_start_date: date | None = None
+    # The bot alerts when the newest database backup (scripts/pg_backup.sh records each one) is older
+    # than this, or none was ever made. 0: backups are not watched (a laptop, a load test).
+    backup_stale_hours: int = Field(default=36, ge=0)
 
     # Learner's CEFR level: picks which curriculum/<level>_topics.yaml is taught.
     # Default for a new learner only: once the learner picks a level in the bot, the
@@ -92,6 +95,9 @@ class Settings(BaseSettings):
     timezone: str = "Europe/Moscow"
     # A lesson not sent within this many hours after its send time is not sent that day.
     lesson_catch_up_hours: int = Field(default=6, ge=1, le=23)
+    # A learner who answered nothing for this many days in a row is paused, with a note on how to
+    # come back (/resume): nobody gets a step, a quiz and a task a day for weeks unread. 0: never.
+    inactivity_pause_days: int = Field(default=7, ge=0)
 
     # Practice after the lesson: the quiz QUIZ_DELAY_MINUTES after the lesson, the translation
     # task at TRANSLATION_SEND_TIME but at least PRACTICE_GAP_MINUTES after the quiz; nothing
@@ -123,9 +129,15 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=120.0, gt=0)
     llm_max_retries: int = Field(default=4, ge=0)
     llm_max_concurrency: int = Field(default=3, ge=1)
+    # What the model may cost in a UTC day, all processes together (estimated prices); 0: no ceiling.
+    # Background work stops at 80 % of it, so gradings and tutor answers keep the rest (llm/spend.py).
+    llm_daily_budget_usd: float = Field(default=0, ge=0)
 
     # Background jobs: how often a failing job is retried, and when a claimed piece of work
     # (a lesson being sent, a lesson being written) is considered abandoned by a dead worker.
+    # Which job stream this worker reads: "interactive" (a learner is waiting), "delivery" (the day's
+    # scheduled sends) or "batch" (long model work).
+    job_queue: Literal["batch", "delivery", "interactive"] = "batch"
     job_max_attempts: int = Field(default=5, ge=1)
     lesson_claim_stale_minutes: int = Field(default=10, ge=1)
     content_generation_stale_minutes: int = Field(default=20, ge=1)
@@ -140,12 +152,12 @@ class Settings(BaseSettings):
     # Jaeger). Empty = tracing disabled; spans become no-ops. Uses the standard
     # OTEL_EXPORTER_OTLP_ENDPOINT env var name.
     otel_exporter_otlp_endpoint: str = ""
-
-    @field_validator("curriculum_start_date", mode="before")
-    @classmethod
-    def empty_date_is_none(cls, value: object) -> object:
-        # GitHub Actions passes an unset variable as an empty string.
-        return value or None
+    # The share of routine traces kept (the minute tick, the day's sends, bot updates): 1.0 keeps
+    # them all, 0.1 one in ten. Traces of model work are always kept.
+    traces_sample_ratio: float = Field(default=1.0, ge=0, le=1)
+    # Put what was sent to the model on `llm.chat` spans too, not only what it answered. Off by
+    # default: a prompt carries the learner's own sentences and whole fetched pages.
+    trace_llm_input: bool = False
 
     @field_validator("timezone")
     @classmethod
@@ -155,9 +167,6 @@ class Settings(BaseSettings):
         except ZoneInfoNotFoundError as error:
             raise ValueError(f"unknown timezone {value!r}") from error
         return value
-
-    def telegram_configured(self) -> bool:
-        return bool(self.telegram_bot_token.get_secret_value()) and bool(self.telegram_chat_id)
 
     def default_schedule(self) -> LearnerSchedule:
         """The schedule a new learner starts with."""
@@ -169,12 +178,7 @@ class Settings(BaseSettings):
         )
 
 
-@lru_cache(maxsize=2)  # кэширует (запоминает) результаты вызова функции
+@lru_cache(maxsize=2)
 def get_settings() -> Settings:
+    """The process's settings, read once: `Settings()` re-reads .env and the environment on every call."""
     return Settings()
-
-
-# Каждый вызов Settings() заново читает .env и переменные окружения и собирает объект.
-# Если get_settings() вызывается в нескольких местах, это повторная лишняя работа.
-# dependency injection (передача зависимостей): настройки создаются один раз
-# «на краю» программы и прокидываются внутрь.

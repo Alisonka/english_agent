@@ -12,6 +12,7 @@ from english_agent.practice_select import (
     StepBank,
     TaggedQuestion,
     assemble_quiz,
+    assemble_review_quiz,
     assemble_translation,
     bank_from_lesson,
     bank_from_step,
@@ -114,6 +115,60 @@ def test_quiz_prefers_questions_not_asked_before() -> None:
     assert set(texts[:2]) == {"Question x3 here", "Question x4 here"}
 
 
+def test_the_question_nearest_the_target_chance_is_asked_first() -> None:
+    today = _bank(1, "t:a", "x")
+    chances = dict(zip((q.question.question for q in today.questions), (0.99, 0.82, 0.40, 0.78, 0.60), strict=True))
+
+    def chance(tagged: TaggedQuestion) -> float:
+        return chances[tagged.question.question]
+
+    for seed in range(5):  # whatever the shuffle: too easy (0.99) and too hard (0.40) stay in the bank
+        block = assemble_quiz(today, [], rng=random.Random(seed), size=2, chance=chance)
+        assert {q.question.question for q in block.questions} == {"Question x1 here", "Question x3 here"}
+
+
+def test_the_aim_moves_with_what_the_learner_said_of_their_last_quiz() -> None:
+    today = _bank(1, "t:a", "x")
+    chances = dict(zip((q.question.question for q in today.questions), (0.99, 0.90, 0.40, 0.80, 0.70), strict=True))
+
+    def chance(tagged: TaggedQuestion) -> float:
+        return chances[tagged.question.question]
+
+    def first(aim: float) -> str:
+        return (
+            assemble_quiz(today, [], rng=random.Random(0), size=1, chance=chance, aim=aim)
+            .questions[0]
+            .question.question
+        )
+
+    assert (first(0.9), first(0.8), first(0.7)) == ("Question x1 here", "Question x3 here", "Question x4 here")
+    review = assemble_review_quiz(
+        [_pick(today, "due", same_topic=False)], 1, rng=random.Random(1), chance=chance, aim=0.9
+    )
+    assert [q.question.question for q in review.questions] == ["Question x1 here"]  # a day of reviews aims the same
+
+
+def test_a_question_never_asked_beats_a_better_fitting_repeat() -> None:
+    today = _bank(1, "t:a", "x")
+    asked = AskedHistory(questions={"t:a": {"Question x1 here"}})
+
+    def chance(tagged: TaggedQuestion) -> float:
+        return 0.8 if tagged.question.question == "Question x1 here" else 0.3
+
+    block = assemble_quiz(today, [], asked=asked, rng=random.Random(0), size=4, chance=chance)
+    assert "Question x1 here" not in {q.question.question for q in block.questions}
+
+
+def test_a_review_quiz_fits_its_questions_to_the_learner_too() -> None:
+    bank = _bank(2, "o:b", "y")
+
+    def chance(tagged: TaggedQuestion) -> float:
+        return 0.81 if tagged.question.question == "Question y4 here" else 0.2
+
+    block = assemble_review_quiz([_pick(bank, "due", same_topic=False)], 1, rng=random.Random(1), chance=chance)
+    assert [q.question.question for q in block.questions] == ["Question y4 here"]
+
+
 def test_translation_has_two_today_and_the_planned_one() -> None:
     block = assemble_translation(
         _bank(1, "t:a", "x"), _pick(_bank(3, "o:c", "z"), "wrong_today", same_topic=False), rng=random.Random(0)
@@ -138,3 +193,21 @@ def test_bank_from_lesson_uses_the_core_item() -> None:
     assert bank.item_key == "there_is_are:core" and bank.item_id == 4
     assert len(bank.questions) == 3 and len(bank.sentences) == 3
     assert all(tagged.item_id == 4 for tagged in bank.questions)
+
+
+def test_a_review_quiz_takes_its_size_from_the_picks_in_turn() -> None:
+    first, second = _bank(1, "a:core", "a"), _bank(2, "b:core", "b")
+    picks = [_pick(first, "due", same_topic=False), _pick(second, "weak", same_topic=False)]
+
+    block = assemble_review_quiz(picks, 3, rng=random.Random(1))
+
+    assert [q.item_key for q in block.questions] == ["a:core", "b:core", "a:core"]
+    assert assemble_review_quiz([], 3).questions == []
+
+
+def test_the_plans_quiz_size_fills_or_cuts_the_quiz() -> None:
+    today, review = _bank(1, "t:a", "x"), _bank(2, "t:b", "y")
+    picks = [_pick(review, "due", same_topic=False)]
+
+    assert len(assemble_quiz(today, picks, rng=random.Random(1), size=2).questions) == 2
+    assert len(assemble_quiz(today, picks, rng=random.Random(1), size=8).questions) == 8

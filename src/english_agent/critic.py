@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from english_agent.llm import ChatLLM, submit_model, tool_schema
 from english_agent.models.cefr import Cefr
-from english_agent.models.golden import GoldenCase, load_goldens_yaml
+from english_agent.models.golden import GoldenCase, load_goldens
 from english_agent.models.review import ReviewIssue, StepReview, SummaryReview
 from english_agent.models.topic import LessonStep, TopicPlan, TopicSummary
 from english_agent.research.models import TopicNotes
@@ -42,7 +42,7 @@ log = logging.getLogger(__name__)
 @lru_cache(maxsize=1)
 def _goldens() -> dict[str, GoldenCase]:
     try:
-        return {case.topic_id: case for case in load_goldens_yaml()}
+        return {case.topic_id: case for case in load_goldens()}
     except FileNotFoundError:
         log.warning("golden set not found: the Critic reviews without known false claims")
         return {}

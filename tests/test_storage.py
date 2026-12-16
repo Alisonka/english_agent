@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from english_agent.items import core_item_from_lesson
@@ -14,7 +14,7 @@ from english_agent.models.lesson import Lesson
 from english_agent.models.plan import DayPlan, StepChoice
 from english_agent.models.practice import TranslationGrade
 from english_agent.models.run import RunReport, StageReport
-from english_agent.models.schedule import LearnerSchedule
+from english_agent.models.schedule import LearnerSchedule, local_today
 from english_agent.models.storage import (
     AskedHistory,
     AssembledQuestion,
@@ -22,6 +22,7 @@ from english_agent.models.storage import (
     ItemDraft,
     LessonRecord,
     PracticeBlock,
+    QuizResult,
 )
 from english_agent.profile import build_profile
 from english_agent.srs import AGAIN, GOOD, ReviewScheduler
@@ -34,14 +35,13 @@ from english_agent.storage import (
     LessonAlreadySentError,
     LessonContentRepo,
     LessonRepo,
-    MaintenanceRepo,
     PlanRepo,
     PracticeRepo,
     ProfileRepo,
     SessionFactory,
     session_scope,
 )
-from english_agent.storage.orm import ErrorRow, EvidenceRow, LessonRow, QuizPollRow, ReviewLogRow
+from english_agent.storage.orm import Base, ErrorRow, EvidenceRow, ItemRow, LessonRow, QuestionStatRow, ReviewLogRow
 from english_agent.versions import SCHEMA_VERSIONS
 
 DAY = date(2026, 11, 3)
@@ -100,13 +100,10 @@ async def test_failed_lesson_can_be_retried_but_a_sent_one_is_final(sessions: Se
         learner.id, DAY, topic_id=lesson.topic_id, cefr="A2", reason="boom", curriculum_version=3
     )
     assert (failed.status, failed.lesson, failed.error) == ("failed", None, "boom")
-    assert not await lessons.sent_on(learner.id, DAY)
 
     sent = await lessons.record_sent(learner.id, DAY, lesson, [1], curriculum_version=3)
     assert sent.id == failed.id
-    assert sent.error is None
-    assert await lessons.sent_on(learner.id, DAY)
-    assert not await lessons.sent_on(learner.id, DAY + timedelta(days=1))
+    assert sent.error is None and sent.status == "sent"
 
     with pytest.raises(LessonAlreadySentError):
         await lessons.record_sent(learner.id, DAY, lesson, [2], curriculum_version=3)
@@ -306,6 +303,125 @@ async def test_poll_without_an_item_is_recorded_but_not_rated(sessions: SessionF
         assert (await session.scalar(select(ErrorRow))).item_id is None
 
 
+async def test_silent_days_are_the_unanswered_run_before_today(sessions: SessionFactory, lesson: Lesson) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    lessons, practice = LessonRepo(sessions), PracticeRepo(sessions, SCHEDULER)
+    days = [DAY + timedelta(days=offset) for offset in range(4)]
+    today = days[-1] + timedelta(days=1)
+    lesson_ids = []
+    for position, day in enumerate(days):
+        record = await lessons.record_sent(learner.id, day, lesson, [position], curriculum_version=1)
+        quiz = await practice.claim_delivery(record.id, "quiz", 1)
+        assert quiz is not None
+        await practice.add_poll(
+            quiz.id,
+            position=0,
+            telegram_poll_id=f"p{position}",
+            telegram_message_id=position,
+            item_id=None,
+            question=lesson.quiz[0],
+        )
+        await practice.mark_sent(quiz.id, [position])
+        lesson_ids.append(record.id)
+
+    silent = await practice.silent_days(learner.id, today, limit=7)
+    assert [(day.lesson_id, day.day, day.topic_id) for day in silent] == [
+        (lesson_ids[index], days[index], lesson.topic_id) for index in (3, 2, 1, 0)
+    ]
+    assert len(await practice.silent_days(learner.id, today, limit=2)) == 2  # never more than asked for
+
+    await practice.record_poll_answer("p1", "42", wrong_option(lesson, 0))  # a wrong vote is still an answer
+    assert [day.day for day in await practice.silent_days(learner.id, today, limit=7)] == [days[3], days[2]]
+    assert await practice.silent_days(learner.id, today + timedelta(days=1), limit=7) == []  # yesterday asked nothing
+
+
+async def test_the_quiz_of_a_day_without_a_step_promises_no_translation(
+    sessions: SessionFactory, lesson: Lesson
+) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    review = await LessonRepo(sessions).record_practice_day(
+        learner.id, DAY, day_type="review_day", cefr="A2", curriculum_version=1
+    )
+    practice = PracticeRepo(sessions, SCHEDULER)
+    delivery = await practice.claim_delivery(review.id, "quiz", 1)
+    assert delivery is not None
+    await practice.add_poll(
+        delivery.id, position=0, telegram_poll_id="p0", telegram_message_id=10, item_id=None, question=lesson.quiz[0]
+    )
+
+    result = await practice.record_poll_answer("p0", "42", [lesson.quiz[0].correct_option])
+
+    assert result is not None and result.completed and not result.translation_follows
+
+
+async def _finished_quiz(
+    sessions: SessionFactory, lesson: Lesson, day: date, *, translated: bool = False
+) -> QuizResult:
+    """The result of the last answer to a one-question quiz of a step day `day`."""
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    record = await LessonRepo(sessions).record_sent(learner.id, day, lesson, [1], curriculum_version=1)
+    practice = PracticeRepo(sessions, SCHEDULER)
+    quiz = await practice.claim_delivery(record.id, "quiz", 1)
+    assert quiz is not None
+    await practice.add_poll(
+        quiz.id, position=0, telegram_poll_id="p0", telegram_message_id=10, item_id=None, question=lesson.quiz[0]
+    )
+    if translated:
+        await practice.claim_delivery(record.id, "translation", 3)
+    result = await practice.record_poll_answer("p0", "42", [lesson.quiz[0].correct_option])
+    assert result is not None and result.completed
+    return result
+
+
+async def test_a_step_days_finished_quiz_promises_the_translation(sessions: SessionFactory, lesson: Lesson) -> None:
+    today = local_today("Europe/Moscow", datetime.now(UTC))  # the learner's own day
+    assert (await _finished_quiz(sessions, lesson, today)).translation_follows
+
+
+async def test_a_quiz_finished_after_its_translation_went_out_promises_nothing(
+    sessions: SessionFactory, lesson: Lesson
+) -> None:
+    today = local_today("Europe/Moscow", datetime.now(UTC))
+    assert not (await _finished_quiz(sessions, lesson, today, translated=True)).translation_follows
+
+
+async def test_an_old_days_quiz_finished_today_promises_nothing(sessions: SessionFactory, lesson: Lesson) -> None:
+    assert not (await _finished_quiz(sessions, lesson, DAY)).translation_follows  # that day's evening is long past
+
+
+async def test_a_probe_answer_is_evidence_of_its_own_kind(sessions: SessionFactory, lesson: Lesson) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    record = await LessonRepo(sessions).record_sent(learner.id, DAY, lesson, [1], curriculum_version=1)
+    item_id = (await ItemRepo(sessions).get_or_create(core_item_from_lesson(lesson), source_lesson_id=record.id))[0].id
+    practice = PracticeRepo(sessions, SCHEDULER)
+    asked = [(lesson.quiz[0], "today"), (lesson.quiz[1], "probe")]
+    block = PracticeBlock(
+        kind="quiz",
+        questions=[
+            AssembledQuestion(question=question, item_id=item_id, item_key="k", source="today", reason=reason)
+            for question, reason in asked
+        ],
+    )
+    delivery = await practice.claim_delivery(record.id, "quiz", 2, payload=block.model_dump(mode="json"))
+    assert delivery is not None
+    for position, (question, _) in enumerate(asked):
+        await practice.add_poll(
+            delivery.id,
+            position=position,
+            telegram_poll_id=f"p{position}",
+            telegram_message_id=10 + position,
+            item_id=item_id,
+            question=question,
+        )
+
+    await practice.record_poll_answer("p0", "42", [lesson.quiz[0].correct_option])
+    await practice.record_poll_answer("p1", "42", wrong_option(lesson, 1))
+
+    async with session_scope(sessions) as session:
+        kinds = (await session.scalars(select(EvidenceRow.kind).order_by(EvidenceRow.id))).all()
+    assert kinds == ["quiz_answer", "probe"]
+
+
 async def test_profile_inputs_and_versions(sessions: SessionFactory, lesson: Lesson) -> None:
     practice, _, item_id = await _quiz_setup(sessions, lesson)
     await practice.record_poll_answer("p0", "42", [lesson.quiz[0].correct_option])
@@ -329,23 +445,6 @@ async def test_profile_inputs_and_versions(sessions: SessionFactory, lesson: Les
     assert await profiles.latest(learner.id) == second
     assert second.schema_version == SCHEMA_VERSIONS["learner_profile"]
     assert second.profile.weak_points[0].item_id == item_id and second.profile.stats.quiz_accuracy == 0.5
-
-
-async def test_maintenance_links_old_polls_and_replays_answers(sessions: SessionFactory, lesson: Lesson) -> None:
-    practice, _, item_id = await _quiz_setup(sessions, lesson, with_item=False)  # polls from before items existed
-    await practice.record_poll_answer("p0", "42", [lesson.quiz[0].correct_option])
-    await practice.record_poll_answer("p1", "42", wrong_option(lesson, 1))
-    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
-    maintenance = MaintenanceRepo(sessions, SCHEDULER)
-
-    assert await maintenance.link_polls_to_items() == 3
-    assert await maintenance.replay_reviews() == 2
-    assert await maintenance.replay_reviews() == 0  # rerun: nothing left to do
-
-    card = await CardRepo(sessions, SCHEDULER).get(learner.id, item_id)
-    assert card is not None and card.reviews == 2
-    async with session_scope(sessions) as session:
-        assert {poll.item_id for poll in (await session.scalars(select(QuizPollRow)))} == {item_id}
 
 
 async def test_translation_answer_lifecycle(sessions: SessionFactory, lesson: Lesson) -> None:
@@ -420,6 +519,90 @@ async def test_quiz_answers_are_evidence_once(sessions: SessionFactory, lesson: 
         ("quiz_answer", "there_is_are", item_id, error.id, False),
     ]
     assert all(e.source_ref.startswith("quiz_answer:") for e in evidence)
+
+
+async def test_a_word_of_feedback_is_evidence_recorded_once(sessions: SessionFactory) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    evidence = EvidenceRepo(sessions)
+    at = datetime(2026, 11, 3, 12, 0, tzinfo=UTC)
+    word: dict[str, Any] = {"topic_id": None, "payload": {"about": "quiz", "value": "hard"}, "at": at}
+
+    assert await evidence.record(learner.id, "feedback", source_ref="feedback:quiz:1", **word) is True
+    assert await evidence.record(learner.id, "feedback", source_ref="feedback:quiz:1", **word) is False
+    await evidence.record(learner.id, "tutor_question", source_ref="tutor:1", topic_id=None, payload={}, at=at)
+
+    [row] = await evidence.of_kind(learner.id, "feedback", at)
+    assert (row.kind, row.payload["value"]) == ("feedback", "hard")
+    assert await evidence.of_kind(learner.id, "feedback", at + timedelta(seconds=1)) == []
+    assert await evidence.of_kind(learner.id + 1, "feedback", at) == []
+
+
+async def test_daily_answers_are_counted_on_the_learners_own_calendar(sessions: SessionFactory) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    evidence = EvidenceRepo(sessions)
+    late = datetime(2026, 11, 3, 22, 30, tzinfo=UTC)  # already the 4th in Moscow, still the 3rd in UTC
+
+    async def answered(number: int, payload: dict[str, Any], at: datetime, kind: Any = "quiz_answer") -> None:
+        await evidence.record(learner.id, kind, source_ref=f"a:{number}", topic_id=None, payload=payload, at=at)
+
+    await answered(1, {"is_correct": True}, late)
+    await answered(2, {"is_correct": False}, late)
+    await answered(3, {"verdict": "correct"}, late + timedelta(hours=12), "translation_sentence")
+    await answered(4, {"verdict": "missing"}, late, "translation_sentence")  # left out: not an answer
+    await answered(5, {"question": "?"}, late, "tutor_question")  # not graded
+    await answered(6, {"is_correct": True}, late - timedelta(days=30))  # before the window
+
+    moscow = await evidence.daily_answers(learner.id, "Europe/Moscow", late - timedelta(days=1))
+    utc = await evidence.daily_answers(learner.id, "UTC", late - timedelta(days=1))
+
+    assert [(day.day, day.answers, day.correct) for day in moscow] == [(date(2026, 11, 4), 3, 2)]
+    assert [(day.day, day.answers, day.correct) for day in utc] == [
+        (date(2026, 11, 3), 2, 1),
+        (date(2026, 11, 4), 1, 1),
+    ]
+
+
+async def test_erasing_a_learner_takes_everything_recorded_about_them(sessions: SessionFactory, lesson: Lesson) -> None:
+    practice, _, _ = await _quiz_setup(sessions, lesson)
+    # A wrong answer leaves a trace in most tables: the answer, an error, evidence, a card, its log, the ability.
+    assert await practice.record_poll_answer("p0", "42", wrong_option(lesson, 0)) is not None
+    learners = LearnerRepo(sessions)
+    learner, other = await learners.get("42"), await learners.get_or_create("43", "A2")
+    assert learner is not None
+    at = datetime(2026, 11, 3, 6, 0, tzinfo=UTC)
+    for owner in (learner, other):
+        plan = DayPlan(learner_id=owner.id, plan_date=DAY, day_type="review_day", source="fallback", created_at=at)
+        await PlanRepo(sessions).commit(plan, now=at)
+
+    assert await learners.erase("42") is True
+    assert await learners.erase("42") is False  # nobody left to erase
+
+    async def rows(table: Any, *where: Any) -> int:
+        async with session_scope(sessions) as session:
+            return int(await session.scalar(select(func.count()).select_from(table).where(*where)) or 0)
+
+    for table in Base.metadata.sorted_tables:
+        if "learner_id" in table.c:
+            assert await rows(table, table.c.learner_id == learner.id) == 0, table.name
+    for name in ("lessons", "practice_deliveries", "quiz_polls", "review_logs"):  # what hung on their rows
+        assert await rows(Base.metadata.tables[name]) == 0, name
+    # What is shared names nobody and stays; another learner is untouched.
+    assert await rows(ItemRow) == 1 and await rows(QuestionStatRow) == 1
+    assert await rows(Base.metadata.tables["day_plans"]) == 1 and await learners.get("43") is not None
+
+
+async def test_the_weekly_digest_is_claimed_once_per_sunday(sessions: SessionFactory) -> None:
+    learners = LearnerRepo(sessions)
+    learner = await learners.get_or_create("42", "A2")
+    sunday = date(2026, 11, 8)
+
+    assert await learners.claim_digest(learner.id, sunday) is True
+    assert await learners.claim_digest(learner.id, sunday) is False
+    assert await learners.claim_digest(learner.id, sunday - timedelta(days=7)) is False  # an older week, late
+    assert await learners.claim_digest(learner.id, sunday + timedelta(days=7)) is True
+    assert await learners.claim_digest(learner.id + 1, sunday) is False  # no such learner
+    stored = await learners.get_by_id(learner.id)
+    assert stored is not None and stored.digest_sent_on == sunday + timedelta(days=7)
 
 
 async def test_invalid_citations_name_every_id_that_cannot_back_a_decision(sessions: SessionFactory) -> None:
@@ -521,7 +704,7 @@ async def test_set_schedule_and_pause_of_an_unknown_chat_return_none(sessions: S
     assert await learners.set_paused("404", True) is None
 
 
-async def test_lesson_statuses_and_sent_topics(sessions: SessionFactory, lesson: Lesson) -> None:
+async def test_lesson_states_come_without_payloads_in_one_query(sessions: SessionFactory, lesson: Lesson) -> None:
     learner = await LearnerRepo(sessions).get_or_create("42", "A2")
     lessons = LessonRepo(sessions)
     await lessons.record_sent(learner.id, DAY, lesson, [1], curriculum_version=1)
@@ -530,10 +713,9 @@ async def test_lesson_statuses_and_sent_topics(sessions: SessionFactory, lesson:
     )
 
     keys = [(learner.id, DAY), (learner.id, DAY + timedelta(days=1)), (learner.id, DAY + timedelta(days=2))]
-    assert await lessons.statuses(keys) == {keys[0]: "sent", keys[1]: "failed"}
-    assert await lessons.statuses([]) == {}
-    assert await lessons.sent_topic_ids(learner.id, "A2") == {lesson.topic_id}
-    assert await lessons.sent_topic_ids(learner.id, "B1") == set()
+    states = await lessons.states(keys)
+    assert {key: state.status for key, state in states.items()} == {keys[0]: "sent", keys[1]: "failed"}
+    assert states[keys[0]].sent_at is not None and await lessons.states([]) == {}
 
 
 # --- shared lesson content -----------------------------------------------------------
@@ -579,6 +761,21 @@ async def test_failed_content_cools_down_then_retries_until_exhausted(sessions: 
     assert (await claim(contents, "c", AT + 3 * STALE, max_attempts=2))[0] == "exhausted"
     assert await contents.unavailable_topics("A2", 1, "key", max_attempts=2) == {"there_is_are"}
     assert await contents.unavailable_topics("A2", 1, "other-key", max_attempts=2) == set()
+
+
+async def test_a_run_that_never_reached_the_model_is_not_one_of_the_topics_attempts(sessions: SessionFactory) -> None:
+    contents = LessonContentRepo(sessions)
+    _, content_id, _ = await claim(contents, "a", AT, max_attempts=1)
+    for round_ in range(1, 4):  # a day without the model: as many tries as it takes, none of them counted
+        waited = await contents.fail(content_id, "LLMBudgetExceeded", attempted=False)
+        assert (waited.status, waited.attempts) == ("failed", 0)
+        assert (await claim(contents, "b", AT + round_ * STALE - timedelta(minutes=1), max_attempts=1))[0] == "busy"
+        outcome, _, attempts = await claim(contents, "b", AT + round_ * STALE + timedelta(minutes=1), max_attempts=1)
+        assert (outcome, attempts) == ("claimed", 1)
+    assert await contents.unavailable_topics("A2", 1, "key", max_attempts=1) == set()
+
+    await contents.fail(content_id, "the Critic rejected step 2")  # a real attempt, and the last one
+    assert (await claim(contents, "c", AT + 9 * STALE, max_attempts=1))[0] == "exhausted"
 
 
 async def test_a_late_failure_does_not_undo_finished_content(sessions: SessionFactory, lesson: Lesson) -> None:
@@ -692,6 +889,32 @@ async def test_unfinished_past_days_are_closed(sessions: SessionFactory) -> None
     assert await lessons.close_past(DAY + timedelta(days=1)) == 1
     [state] = (await lessons.states([(learner.id, DAY)])).values()
     assert state.status == "skipped"
+
+
+async def test_delivered_days_are_the_days_something_went_out(sessions: SessionFactory, lesson: Lesson) -> None:
+    learner = await LearnerRepo(sessions).get_or_create("42", "A2")
+    lessons = LessonRepo(sessions)
+
+    def ago(days: int) -> date:
+        return DAY - timedelta(days=days)
+
+    async def practice_day(day: date, day_type: str) -> None:
+        await lessons.record_practice_day(learner.id, day, day_type=day_type, cefr="A2", curriculum_version=1)
+
+    await lessons.record_sent(learner.id, ago(9), lesson, [1], curriculum_version=1)
+    await practice_day(ago(8), "review_day")
+    await practice_day(ago(3), "paused")  # the marker of a pause is no delivery
+    await lessons.record_failed(
+        learner.id, ago(2), topic_id="there_is_are", cefr="A2", reason="boom", curriculum_version=1
+    )
+    await practice_day(ago(1), "light_day")
+    await lessons.record_sent(learner.id, DAY, lesson, [2], curriculum_version=1)  # not before DAY
+
+    days = await lessons.delivered_days(learner.id, DAY)
+
+    assert [(day.day, day.kind) for day in days] == [(ago(9), "step"), (ago(8), "review_day"), (ago(1), "light_day")]
+    assert [day.day for day in await lessons.delivered_days(learner.id, DAY, limit=2)] == [ago(8), ago(1)]
+    assert await lessons.delivered_days(learner.id + 1, DAY) == []
 
 
 async def test_grading_attempts_are_counted_and_stale_ones_found(sessions: SessionFactory, lesson: Lesson) -> None:
@@ -884,3 +1107,10 @@ async def test_an_exam_answer_is_evidence_and_moves_the_ability(sessions: Sessio
     assert evidence.kind == "exam_answer" and evidence.payload["question_key"] == key and "elo" in evidence.payload
     assert await EvidenceRepo(sessions).question_keys(learner.id) == {key}
     assert await exams.last_exam_on(learner.id) == DAY
+    # A placement test examines nothing: its topics stay open to a checkpoint exam.
+    await exams.create(learner.id, DAY, ["have_got"], 0.0, pool, kind="placement")
+    assert await exams.examined_topics(learner.id) == {"there_is_are"}
+    of_day = await exams.of_day(learner.id, DAY)
+    assert of_day is not None and (of_day.id, of_day.kind) == (exam.id, "exam")
+    assert await exams.of_day(learner.id, DAY + timedelta(days=1)) is None
+    assert await exams.examined_topics(learner.id + 1) == set()

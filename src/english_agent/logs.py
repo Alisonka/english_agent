@@ -114,11 +114,16 @@ class _StderrHandler(logging.StreamHandler[TextIO]):
         pass
 
 
-def configure_logging(settings: Settings) -> None:
-    """Install the project handler on the root logger. Safe to call more than once."""
+def configure_logging(settings: Settings, *, exclusive: bool = False) -> None:
+    """Install the project handler on the root logger. Safe to call more than once.
+
+    `exclusive` also removes the handlers others installed: `taskiq worker` configures the root
+    logger before our startup hook runs, and with both handlers every record is written twice,
+    once in its text format, without the bound fields.
+    """
     root = logging.getLogger()
-    for handler in [h for h in root.handlers if isinstance(h, _StderrHandler)]:
-        root.removeHandler(handler)  # only ours: pytest's capture handlers stay
+    for handler in [h for h in root.handlers if exclusive or isinstance(h, _StderrHandler)]:
+        root.removeHandler(handler)  # by default only ours: pytest's capture handlers stay
     handler = _StderrHandler()
     handler.addFilter(ContextFilter())
     handler.setFormatter(JsonLineFormatter() if settings.log_format == "json" else TextFormatter(_TEXT_FORMAT))

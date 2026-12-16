@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
 from opentelemetry.trace import Span
 
 from english_agent.llm import AssistantTurn, ToolCall, Usage
@@ -93,6 +95,30 @@ async def test_parallel_calls_run_at_once_and_keep_their_order() -> None:
     assert tool_results(messages) == ["b", "a"]
 
 
+async def test_inside_a_checkpointed_graph_the_loop_stores_nothing() -> None:
+    class Outer(TypedDict, total=False):
+        result: str
+
+    async def agent(state: Outer) -> Outer:
+        llm = ScriptedLLM([calls("read"), calls("done")])
+        messages: list[dict[str, Any]] = [{"role": "user", "content": "private words"}]
+        result, _ = await run_tool_loop(llm, messages, [], echo, max_steps=3, nudge=NUDGE)
+        return {"result": str(result)}
+
+    graph = StateGraph(Outer)
+    graph.add_node("agent", agent)
+    graph.add_edge(START, "agent")
+    graph.add_edge("agent", END)
+    saver = InMemorySaver()
+
+    final = await graph.compile(checkpointer=saver).ainvoke({}, {"configurable": {"thread_id": "t"}})
+
+    assert final["result"] == "done at 2"
+    stored = [checkpoint async for checkpoint in saver.alist({"configurable": {"thread_id": "t"}})]
+    assert stored and {checkpoint.config["configurable"]["checkpoint_ns"] for checkpoint in stored} == {""}
+    assert "private words" not in repr(stored)
+
+
 async def test_metered_llm_stops_at_the_call_limit() -> None:
     budget = Budget(max_calls=2, max_cost_usd=10.0, subject="the session")
     llm = MeteredLLM(ScriptedLLM([calls("read", cost=0.25), calls("read", cost=0.5), calls("done")]), budget)
@@ -131,3 +157,10 @@ async def test_a_subagent_failure_or_the_subagent_cap_is_a_tool_error() -> None:
     with pytest.raises(ToolError, match="2 subagent calls"):
         await run_subagent(budget, "diagnostician", ok)
     assert budget.subagent_calls == 2
+
+
+async def test_a_model_without_a_price_stops_the_budget() -> None:
+    budget = Budget(max_calls=10, max_cost_usd=1.0)
+    budget.charge(AssistantTurn(content="x", usage=Usage(input_tokens=10, cost_usd=None)))
+    with pytest.raises(BudgetExceeded, match="no price"):
+        budget.check()

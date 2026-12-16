@@ -1,13 +1,14 @@
 """Where a learner is in the course: which step comes next, and whether a step needs re-teaching.
 
 Pure functions over the learner's sent steps (`SentStep`) and their per-item accuracy, so the
-rules are tested without a database. `next_step` replaces `next_topic` for the step-based course:
-it advances within a topic, inserts a re-teach when a step is not sticking, and signals when the
-learner is leaving a finished topic (so its cheat sheet can be sent).
+rules are tested without a database. `next_step` advances within a topic, inserts a re-teach
+when a step is not sticking, and signals when the learner is leaving a finished topic (so its
+cheat sheet can be sent).
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 
 from english_agent.models.curriculum import Curriculum, CurriculumTopic
@@ -65,16 +66,20 @@ def reteach_candidate(
     *,
     threshold: float = RETEACH_THRESHOLD,
     min_checks: int = RETEACH_MIN_CHECKS,
+    unclear: Collection[str] = (),
 ) -> str | None:
     """The slug of the earliest main step that is not sticking and has no re-teach yet, or None.
 
     Not sticking = checked at least `min_checks` times over at least `RETEACH_MIN_DAYS` days with
-    accuracy below `threshold`. At most one re-teach per step (an existing alt row disqualifies it).
+    accuracy below `threshold`, or the learner said so themselves (`unclear`: the item keys of steps
+    they marked as not clear). At most one re-teach per step (an existing alt row disqualifies it).
     """
     reteached = {row.step_slug for row in progress.sent if row.variant == "alt"}
     for row in sorted((r for r in progress.sent if r.variant == "main"), key=lambda r: r.step_index):
         if row.step_slug in reteached:
             continue
+        if row.item_key in unclear:
+            return row.step_slug
         accuracy_of = accuracy.get(row.item_key)
         if (
             accuracy_of is not None
@@ -103,10 +108,12 @@ def next_step(
     accuracy: dict[str, ItemAccuracy],
     *,
     frontier: set[str] | None = None,
+    unclear: Collection[str] = (),
 ) -> NextStep | None:
     """The learner's next step, or None once every topic is done or skipped.
 
-    A re-teach of the current (or just-finished) topic is preferred over advancing. Starting a new
+    A re-teach of the current (or just-finished) topic is preferred over advancing: a step whose
+    accuracy stays low, or one the learner marked as not clear (`unclear`, item keys). Starting a new
     topic carries `leaving` = the topic just finished, so the caller can send its cheat sheet.
     With `frontier`, a new topic is the first one in order whose prerequisites are known; when no
     remaining topic is on the frontier, the order alone decides (a lesson always comes).
@@ -118,7 +125,7 @@ def next_step(
         here = progress.get(topic.id)
         if topic.id in skipped or here is None or is_done(here):
             continue
-        slug = reteach_candidate(here, accuracy)
+        slug = reteach_candidate(here, accuracy, unclear=unclear)
         if slug is not None:
             return NextStep(topic, _index_of(here, slug), "alt", here.content_id, None)
         return NextStep(topic, _first_missing_main_index(here), "main", here.content_id, None)
@@ -132,28 +139,31 @@ def next_step(
             last_done = topic
             continue
         if here is not None:
-            slug = reteach_candidate(here, accuracy)
+            slug = reteach_candidate(here, accuracy, unclear=unclear)
             if slug is not None:
                 return NextStep(topic, _index_of(here, slug), "alt", here.content_id, None)
             return NextStep(topic, _first_missing_main_index(here), "main", here.content_id, None)
         # A new topic: first honour a re-teach owed on the topic just finished.
-        owed = _owed_reteach(last_done, progress, accuracy)
+        owed = _owed_reteach(last_done, progress, accuracy, unclear)
         if owed is not None:
             return owed
         candidate = NextStep(topic, 1, "main", None, last_done.id if last_done is not None else None)
         if frontier is None or topic.id in frontier:
             return candidate
         off_frontier = off_frontier or candidate
-    return _owed_reteach(last_done, progress, accuracy) or off_frontier
+    return _owed_reteach(last_done, progress, accuracy, unclear) or off_frontier
 
 
 def _owed_reteach(
-    last_done: CurriculumTopic | None, progress: dict[str, TopicProgress], accuracy: dict[str, ItemAccuracy]
+    last_done: CurriculumTopic | None,
+    progress: dict[str, TopicProgress],
+    accuracy: dict[str, ItemAccuracy],
+    unclear: Collection[str] = (),
 ) -> NextStep | None:
     if last_done is None:
         return None
     here = progress[last_done.id]
-    slug = reteach_candidate(here, accuracy)
+    slug = reteach_candidate(here, accuracy, unclear=unclear)
     if slug is None:
         return None
     return NextStep(last_done, _index_of(here, slug), "alt", here.content_id, None)

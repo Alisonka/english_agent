@@ -28,16 +28,17 @@ DayType = Literal[
 ]
 # Day types that send a step of a topic's content (the others are practice-only or exam days).
 STEP_DAYS: frozenset[DayType] = frozenset({"new_topic", "continue_topic", "reteach", "remedial", "contrast"})
+# The others: such a day's row in `lessons` carries its day type where a step day has its topic.
+PRACTICE_DAYS: frozenset[DayType] = frozenset({"review_day", "exam", "light_day"})
 PlanSource = Literal["agent", "fallback"]
 PlanState = Literal["pending", "running", "committed", "fallback"]
 
 
 class PracticeDirective(BaseModel):
-    """How the day's practice leans: focus items, probe questions, target difficulty, size."""
+    """How the day's practice leans: focus items, probe questions, size. Practice delivery executes all three."""
 
     focus_item_keys: list[str] = Field(default_factory=list, max_length=10)
     probe_question_keys: list[str] = Field(default_factory=list, max_length=5)
-    target_success: float | None = Field(default=None, ge=0.3, le=0.95)  # predicted chance per question
     quiz_size: int | None = Field(default=None, ge=1, le=12)
 
 

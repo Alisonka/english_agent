@@ -8,25 +8,39 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
-from aiogram.methods import SendMessage
+from aiogram.methods import SendMessage, SendPoll
 from sqlalchemy.exc import SQLAlchemyError
 
 from conftest import topic_content_payload
-from english_agent import pipeline
+from english_agent import feedback, pipeline
 from english_agent.config import Settings
 from english_agent.content import content_key
+from english_agent.day_plan import REVIEW_DAY_DUE, REVIEW_DAY_QUIZ
 from english_agent.examiner import continue_exam
+from english_agent.jobs.planner import plan_tick
 from english_agent.models.content_order import ContentBrief
 from english_agent.models.curriculum import load_curriculum
 from english_agent.models.lesson import Lesson
 from english_agent.models.plan import DayPlan, FallbackBranch, StepChoice
 from english_agent.models.run import RunReport
-from english_agent.models.storage import LearnerRecord
+from english_agent.models.storage import ItemDraft, LearnerRecord
 from english_agent.models.topic import TopicContent
-from english_agent.session_runner import TopicSession
+from english_agent.session_runner import RunThread, TopicSession
+from english_agent.srs import GOOD
 from english_agent.storage import Stores, open_stores
 from english_agent.telegram import Sender, make_bot
-from fakes import FakeExams, FakeKnowledge, FakeLearners, FakeLessons, fake_contents, fake_items, fake_stores
+from fakes import (
+    FakeEvidence,
+    FakeExams,
+    FakeKnowledge,
+    FakeLearners,
+    FakeLessons,
+    fake_contents,
+    fake_graphs,
+    fake_items,
+    fake_practice,
+    fake_stores,
+)
 from telegram_fake import FakeTelegram, blocked_by, fake_sender
 
 
@@ -105,11 +119,20 @@ Tick = Callable[..., Awaitable[int]]
 
 @pytest.fixture
 def run_tick(telegram: FakeTelegram) -> Tick:
-    """`run_lesson_tick` with the fake Bot API: run_tick(stores, now, settings=tick_settings())."""
+    """One scheduler tick with the fake Bot API: run_tick(stores, now, settings=tick_settings()).
+
+    Every learner the tick finds due gets what their `deliver_lesson` job runs; returns how many
+    runs ended without error.
+    """
 
     async def run(stores: Stores, now: datetime, settings: Settings | None = None) -> int:
         runtime = pipeline.Runtime(settings or tick_settings(), stores, fake_sender(telegram))
-        return await pipeline.run_lesson_tick(runtime, now)
+        done = 0
+        for learner_id, day in (await plan_tick(runtime, now)).lessons:
+            learner = await stores.learners.get_by_id(learner_id)
+            assert learner is not None
+            done += await pipeline.run_lesson_for_learner(runtime, learner, day, now=now) == pipeline.OK
+        return done
 
     return run
 
@@ -281,28 +304,6 @@ def test_main_failure_notice_that_cannot_be_delivered_is_logged(
 START = date(2026, 11, 1)
 
 
-def test_topic_for_day_follows_curriculum_order() -> None:
-    curriculum = load_curriculum()
-    ordered = curriculum.topic_ids()
-
-    days = [0, 1, len(ordered) - 1, len(ordered)]
-    picked = [pipeline.topic_for_day(curriculum, day) for day in days]
-    assert [topic.id if topic else None for topic in picked] == [ordered[0], ordered[1], ordered[-1], None]
-    with pytest.raises(ValueError):
-        pipeline.topic_for_day(curriculum, -1)
-
-
-def test_next_topic_is_the_first_one_not_sent_yet() -> None:
-    curriculum = load_curriculum()
-    ordered = curriculum.topic_ids()
-
-    first = pipeline.next_topic(curriculum, set())
-    assert first is not None and first.id == ordered[0]
-    picked = pipeline.next_topic(curriculum, {ordered[0], ordered[2]})
-    assert picked is not None and picked.id == ordered[1]  # a gap (a failed day) is filled first
-    assert pipeline.next_topic(curriculum, set(ordered)) is None
-
-
 @pytest.fixture
 def generated(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Stub the generator (previews and the database-backed path alike), collecting the topic ids asked for."""
@@ -314,12 +315,6 @@ def generated(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     monkeypatch.setattr(pipeline, "run_topic_session", fake_topic)
     return topics
-
-
-def preview(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> None:
-    values: dict[str, Any] = {"curriculum_start_date": START}
-    settings = make_settings(**(values | overrides))
-    monkeypatch.setattr(pipeline, "get_settings", lambda: settings)
 
 
 def test_main_sends_the_learners_next_topic(
@@ -338,60 +333,19 @@ def test_main_sends_the_learners_next_topic(
     assert len(sent) == 2  # step 1 on the first day, step 2 on the third
 
 
-def test_main_no_send_previews_the_topic_of_today(monkeypatch: pytest.MonkeyPatch, generated: list[str]) -> None:
-    preview(monkeypatch, curriculum_start_date=pipeline.local_today(make_settings()))
-    assert pipeline.main(["--no-send"]) == 0
-    assert generated == [load_curriculum().topic_ids()[0]]
-
-
-def test_main_explicit_topic_overrides_the_preview_day(monkeypatch: pytest.MonkeyPatch, generated: list[str]) -> None:
-    preview(monkeypatch)
-    assert pipeline.main(["--topic", "there_is_are", "--date", "2026-11-01", "--no-send"]) == 0
-    assert generated == ["there_is_are"]
-
-
-def test_main_preview_requires_start_date_without_topic(
+def test_main_preview_needs_its_topic_named(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, generated: list[str]
 ) -> None:
-    preview(monkeypatch, curriculum_start_date=None)
-    assert pipeline.main(["--no-send"]) == 2
-    assert "CURRICULUM_START_DATE" in caplog.text
-    assert generated == []
-
-
-def test_main_preview_before_course_start_does_nothing(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], generated: list[str]
-) -> None:
-    preview(monkeypatch)
-    assert pipeline.main(["--date", "2026-10-31", "--no-send"]) == 0
-    assert "course starts on 2026-11-01" in capsys.readouterr().out
-    assert generated == []
-
-
-def test_main_preview_after_the_last_topic_stays_silent(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    fake_telegram: None,
-    sent: Sent,
-) -> None:
-    preview(monkeypatch)
-    day = START + timedelta(days=len(load_curriculum().topics))
-    assert pipeline.main(["--date", day.isoformat(), "--no-send"]) == 0
-    assert pipeline.COURSE_FINISHED in capsys.readouterr().out
-    assert sent == []
+    monkeypatch.setattr(pipeline, "get_settings", make_settings)
+    assert pipeline.main(["--no-send"]) == 2  # whose next lesson? That is in the database
+    assert "--topic" in caplog.text and generated == []
 
 
 def test_main_rejects_malformed_date(monkeypatch: pytest.MonkeyPatch) -> None:
-    preview(monkeypatch)
+    monkeypatch.setattr(pipeline, "get_settings", make_settings)
     with pytest.raises(SystemExit) as info:
         pipeline.main(["--date", "01.11.2026"])
     assert info.value.code == 2
-
-
-@pytest.mark.parametrize(("raw", "expected"), [("2026-11-01", START), ("", None)])
-def test_start_date_from_env(monkeypatch: pytest.MonkeyPatch, raw: str, expected: date | None) -> None:
-    monkeypatch.setenv("CURRICULUM_START_DATE", raw)
-    assert make_settings().curriculum_start_date == expected
 
 
 MSK = ZoneInfo("Europe/Moscow")
@@ -461,6 +415,44 @@ async def test_a_committed_plan_is_what_the_morning_sends(
     assert record is not None and record.state == "committed"  # the morning did not replace it
 
 
+async def test_the_mentors_reason_opens_the_step_and_the_policys_ordinary_day_has_none(
+    run_tick: Tick, generated: list[str], fake_telegram: None, sent: Sent
+) -> None:
+    stores, learners, _ = fake_stores()
+    planned, ordinary = started(learners, "42"), started(learners, "43")
+    agent_plan = DayPlan(
+        learner_id=planned.id,
+        plan_date=START,
+        day_type="new_topic",
+        step=StepChoice(topic_id="there_is_are", step_index=1),
+        explanation_ru="Вчера всё получилось, поэтому сегодня новая тема.",
+        source="agent",
+        created_at=msk(8),
+    )
+    await stores.plans.commit(agent_plan, now=msk(8))
+
+    await run_tick(stores, msk(9, 0))
+
+    texts = {message["chat_id"]: message["text"] for message in sent}
+    assert texts["42"].startswith("🧭 <i>Вчера всё получилось, поэтому сегодня новая тема.</i>\n\n📘")
+    assert texts["43"].startswith("📘")  # "the next step of the course" is what the header already says
+    assert ordinary.id != planned.id
+
+
+def test_the_policy_explains_a_reteach_day() -> None:
+    again = DayPlan(
+        learner_id=1,
+        plan_date=START,
+        day_type="reteach",
+        step=StepChoice(topic_id="there_is_are", step_index=1, variant="alt"),
+        explanation_ru="Ещё раз про «there is», другими словами.",
+        source="fallback",
+        created_at=msk(8),
+    )
+    assert pipeline._says_why(again)
+    assert not pipeline._says_why(again.model_copy(update={"day_type": "continue_topic"}))
+
+
 async def test_a_plan_without_a_step_sends_no_lesson(
     run_tick: Tick, generated: list[str], fake_telegram: None, sent: Sent
 ) -> None:
@@ -472,6 +464,9 @@ async def test_a_plan_without_a_step_sends_no_lesson(
     await run_tick(stores, msk(9, 0))
 
     assert generated == [] and sent == []
+    state = (await stores.lessons.states([(learner.id, START)]))[(learner.id, START)]
+    assert state.status == "skipped"  # the day is closed: the scheduler does not offer it every minute
+    assert await stores.lessons.sent_steps(learner.id, "A2") == []  # and it is no part of the course
 
 
 async def test_tick_serves_every_learner_on_their_own_schedule(
@@ -524,26 +519,84 @@ async def test_failed_day_keeps_its_topic_for_the_next_day(
     assert len(sent) == 2  # the failure notice, then the lesson
 
 
-async def test_one_learners_failure_does_not_stop_the_others(
-    run_tick: Tick, lesson: Lesson, monkeypatch: pytest.MonkeyPatch, fake_telegram: None, sent: Sent
+async def _quiz_went_out(stores: Stores, lesson_id: int, question: Any, poll_id: str) -> None:
+    """The day's quiz as the practice job leaves it: claimed, one poll, sent."""
+    practice = fake_practice(stores)
+    quiz = await practice.claim_delivery(lesson_id, "quiz", 1)
+    assert quiz is not None
+    await practice.add_poll(
+        quiz.id, position=0, telegram_poll_id=poll_id, telegram_message_id=1, item_id=None, question=question
+    )
+    await practice.mark_sent(quiz.id, [1])
+
+
+async def test_a_learner_who_stopped_answering_is_paused_with_a_way_back(
+    run_tick: Tick, lesson: Lesson, generated: list[str], telegram: FakeTelegram, sent: Sent
 ) -> None:
-    stores, learners, _ = fake_stores()
-    started(learners, "42", cefr="B1")
-    started(learners, "43")
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    settings = make_settings(telegram_bot_token="123:TOKEN", inactivity_pause_days=2)
+    days = [START + timedelta(days=offset) for offset in range(4)]
+    for day in days[:2]:  # two days: the step and its quiz go out, nothing comes back
+        await run_tick(stores, msk(9, 0, day), settings)
+        await _quiz_went_out(stores, lessons.rows[(learner.id, day)].id, lesson.quiz[0], f"p{day.day}")
 
-    monkeypatch.setattr(pipeline, "run_topic_session", echo_topic())
-    monkeypatch.setattr(pipeline, "load_curriculum", unreadable_for_b1(pipeline.load_curriculum))
-    await run_tick(stores, msk(9, 0))
-    assert [message["chat_id"] for message in sent] == ["43"]
+    await run_tick(stores, msk(9, 0, days[2]), settings)
+
+    paused = await stores.learners.get_by_id(learner.id)
+    assert paused is not None and paused.paused_at is not None and not paused.receives_lessons
+    assert sent[-1]["text"] == pipeline.INACTIVE_PAUSED and len(sent) == 3  # two steps, then the note
+    assert lessons.rows[(learner.id, days[2])].status == "skipped"  # the day is closed, not retried every minute
+    missed = [r for r in cast(FakeEvidence, stores.evidence).records if r.kind == "missed_day"]
+    assert [r.payload["streak"] for r in missed] == [1, 2]
+
+    # The same morning's job delivered again, its worker having died before the pause was stored:
+    # the learner is paused now, and not told twice.
+    await stores.learners.set_paused("42", False)
+    runtime = pipeline.Runtime(settings, stores, fake_sender(telegram))
+    assert await pipeline.run_lesson_for_learner(runtime, learner, days[2], now=msk(9, 1, days[2])) == pipeline.OK
+    again = await stores.learners.get_by_id(learner.id)
+    assert again is not None and again.paused_at is not None and len(sent) == 3
+
+    await stores.learners.set_paused("42", False)  # /resume
+    await run_tick(stores, msk(9, 0, days[3]), settings)
+    assert lessons.rows[(learner.id, days[3])].status == "sent"  # the count starts anew: no second pause
 
 
-def unreadable_for_b1(load: Any) -> Any:
-    def load_curriculum(cefr: str = "A2") -> Any:
-        if cefr == "B1":
-            raise ValueError("broken curriculum file")
-        return load(cefr)
+async def test_one_answer_keeps_the_lessons_coming(
+    run_tick: Tick, lesson: Lesson, generated: list[str], fake_telegram: None, sent: Sent
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    settings = make_settings(telegram_bot_token="123:TOKEN", inactivity_pause_days=2)
+    days = [START + timedelta(days=offset) for offset in range(3)]
+    for day in days[:2]:
+        await run_tick(stores, msk(9, 0, day), settings)
+        await _quiz_went_out(stores, lessons.rows[(learner.id, day)].id, lesson.quiz[0], f"p{day.day}")
+    await fake_practice(stores).record_poll_answer(f"p{days[1].day}", "42", [0])  # a vote, right or wrong
 
-    return load_curriculum
+    await run_tick(stores, msk(9, 0, days[2]), settings)
+
+    assert lessons.rows[(learner.id, days[2])].status == "sent"
+    missed = [r for r in cast(FakeEvidence, stores.evidence).records if r.kind == "missed_day"]
+    assert [r.payload["day"] for r in missed] == [days[0].isoformat()]  # the first day only: the run was broken
+
+
+async def test_inactivity_pause_can_be_turned_off(
+    run_tick: Tick, lesson: Lesson, generated: list[str], fake_telegram: None, sent: Sent
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    settings = make_settings(telegram_bot_token="123:TOKEN", inactivity_pause_days=0)
+    days = [START + timedelta(days=offset) for offset in range(3)]
+    for day in days[:2]:
+        await run_tick(stores, msk(9, 0, day), settings)
+        await _quiz_went_out(stores, lessons.rows[(learner.id, day)].id, lesson.quiz[0], f"p{day.day}")
+
+    await run_tick(stores, msk(9, 0, days[2]), settings)
+
+    assert lessons.rows[(learner.id, days[2])].status == "sent"  # never paused, but the missed days are on record
+    assert len([r for r in cast(FakeEvidence, stores.evidence).records if r.kind == "missed_day"]) == 2
 
 
 async def test_finished_course_is_announced_once(run_tick: Tick, fake_telegram: None, sent: Sent) -> None:
@@ -649,6 +702,55 @@ async def test_content_being_written_elsewhere_is_retried_on_the_next_tick(
     assert generated == [] and len(sent) == 1
 
 
+async def _day_three_without_its_topic(run_tick: Tick, monkeypatch: pytest.MonkeyPatch) -> tuple[Stores, date]:
+    """A learner with one finished topic and a card on it, on the morning the next topic fails to write."""
+    stores, learners, _ = fake_stores()
+    learner = started(learners)
+    written: list[str] = []
+
+    async def fake_generate(topic: Any, settings: Any, **kwargs: Any) -> TopicSession:
+        written.append(topic.id)
+        return session(topic_content(topic.id) if len(written) == 1 else None)  # the second topic fails
+
+    monkeypatch.setattr(pipeline, "run_topic_session", fake_generate)
+    await run_tick(stores, msk(9, 0))  # the first topic, step 1
+    item = await fake_items(stores).get_by_key(f"{written[0]}:singular")
+    assert item is not None
+    await stores.cards.review(learner.id, item.id, GOOD, msk(10), source="quiz", source_ref="quiz_answer:1")
+    await run_tick(stores, msk(9, 0, START + timedelta(days=1)))  # step 2: the topic is finished
+    return stores, START + timedelta(days=2)
+
+
+async def test_an_unwritten_topic_becomes_a_review_of_what_the_learner_knows(
+    run_tick: Tick, monkeypatch: pytest.MonkeyPatch, telegram: FakeTelegram, sent: Sent
+) -> None:
+    stores, third = await _day_three_without_its_topic(run_tick, monkeypatch)
+
+    await run_tick(stores, msk(9, 0, third))
+
+    [state] = (await stores.lessons.states([(1, third)])).values()
+    assert state.status == "skipped"  # the topic comes again tomorrow
+    texts = [message["text"] for message in sent]
+    assert texts[-2] == pipeline.REVIEW_INSTEAD and "Проверь себя" in texts[-1]  # the reason, then the quiz
+    assert not any("не получился" in text for text in texts)
+    assert telegram.of(SendPoll)  # questions on the step the learner has a card for
+
+
+async def test_a_review_cut_short_by_telegram_is_not_followed_by_a_failure_notice(
+    run_tick: Tick, monkeypatch: pytest.MonkeyPatch, telegram: FakeTelegram, sent: Sent
+) -> None:
+    stores, third = await _day_three_without_its_topic(run_tick, monkeypatch)
+    telegram.fail = lambda method: (
+        (500, {"error_code": 500, "description": "oops"}) if isinstance(method, SendPoll) else None
+    )
+
+    await run_tick(stores, msk(9, 0, third))
+
+    texts = [message["text"] for message in sent]
+    assert pipeline.REVIEW_INSTEAD in texts  # the review had begun when Telegram failed
+    assert not any("не получился" in text for text in texts)  # so "the lesson failed" would only confuse
+
+
 async def test_a_topic_whose_every_attempt_failed_is_skipped(
     run_tick: Tick, generated: list[str], fake_telegram: None, sent: Sent
 ) -> None:
@@ -672,6 +774,60 @@ async def test_a_topic_whose_every_attempt_failed_is_skipped(
     await run_tick(stores, msk(9, 0), settings)
     assert generated == [ordered[1]]
     assert lessons.rows[(learner.id, START)].topic_id == ordered[1]
+
+
+async def test_a_day_without_the_model_does_not_cost_a_topic_its_attempts(
+    run_tick: Tick, monkeypatch: pytest.MonkeyPatch, fake_telegram: None, sent: Sent
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    settings = make_settings(telegram_bot_token="123:TOKEN", job_max_attempts=1)
+    first = load_curriculum().topic_ids()[0]
+    absent = TopicSession(None, RunReport(outcome="failed", error="LLMBudgetExceeded: $10 spent"), never_started=True)
+    monkeypatch.setattr(pipeline, "run_topic_session", returns(absent))
+
+    await run_tick(stores, msk(9, 0), settings)  # the budget is spent: no topic today
+
+    assert lessons.rows[(learner.id, START)].status == "skipped" and "не получился" in sent[-1]["text"]
+    [content] = fake_contents(stores).rows.values()
+    assert (content.status, content.attempts) == ("failed", 0)
+
+    monkeypatch.setattr(pipeline, "run_topic_session", echo_topic())
+    await run_tick(stores, msk(9, 0, START + timedelta(days=1)), settings)  # the model is back
+
+    tomorrow = lessons.rows[(learner.id, START + timedelta(days=1))]
+    assert (tomorrow.status, tomorrow.topic_id) == ("sent", first)  # the same topic, not the one after it
+
+
+async def test_the_next_attempt_gets_the_last_ones_progress_until_the_content_is_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stores, _, _ = fake_stores()
+    runtime = pipeline.Runtime(tick_settings(), stores, fake_sender(FakeTelegram()), graphs=fake_graphs())
+    topic = load_curriculum().topics[0]
+    outcomes = iter([session(None, error="LLMUnavailable: HTTP 529"), session(topic_content(topic.id))])
+    threads: list[RunThread] = []
+    forgotten: list[str] = []
+
+    async def fake_generate(topic: Any, settings: Any, *, thread: RunThread, **kwargs: Any) -> TopicSession:
+        threads.append(thread)
+        return next(outcomes)
+
+    async def forget(self: RunThread) -> None:
+        forgotten.append(self.id)
+
+    monkeypatch.setattr(pipeline, "run_topic_session", fake_generate)
+    monkeypatch.setattr(RunThread, "forget", forget)
+
+    failed = await pipeline.ensure_content(runtime, topic, "A2", 1, now=msk(9, 0))
+    assert failed is not None and failed.status == "failed"
+    assert forgotten == []  # kept: the next attempt goes on from it
+
+    ready = await pipeline.ensure_content(runtime, topic, "A2", 1, now=msk(10, 0))
+    assert ready is not None and ready.status == "ready"
+    first, second = threads
+    assert first.id == second.id and first.earlier is None and second.earlier == failed.run
+    assert forgotten == [second.id]
 
 
 # --- interrupted deliveries ----------------------------------------------------------
@@ -794,6 +950,135 @@ async def test_ordered_content_not_ready_by_morning_runs_the_fallback_branch(
     assert generated == [] and sent == []  # a review day: no lesson, no content written in the morning
 
 
+# --- the rule days: back from a pause, piled-up reviews, the checkpoint exam ----------------
+
+
+async def _has_a_card(stores: Stores, learner: LearnerRecord, item_key: str, at: datetime) -> None:
+    """One right answer on the item: the learner has a card on it, due a day later."""
+    item = await fake_items(stores).get_by_key(item_key)
+    assert item is not None
+    await stores.cards.review(learner.id, item.id, GOOD, at, source="quiz", source_ref=f"quiz_answer:{item_key}")
+
+
+async def _day_type(stores: Stores, learner: LearnerRecord, day: date) -> str:
+    record = await stores.plans.get(learner.id, day)
+    assert record is not None and record.plan is not None and record.plan.source == "fallback"
+    return record.plan.day_type
+
+
+async def test_a_learner_back_from_a_pause_warms_up_before_the_course_goes_on(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram, sent: Sent
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    await run_tick(stores, msk(9, 0))  # step 1 of the first topic
+    await _has_a_card(stores, learner, f"{generated[0]}:singular", msk(10))
+    back = START + timedelta(days=10)
+
+    await run_tick(stores, msk(9, 0, back))
+
+    assert await _day_type(stores, learner, back) == "light_day"
+    texts = [message["text"] for message in sent]
+    assert texts[-2].startswith("С возвращением") and "Проверь себя" in texts[-1]  # the reason, then the quiz
+    assert telegram.of(SendPoll)
+    assert lessons.rows[(learner.id, back)].topic_id == "light_day"
+    assert len(await stores.lessons.sent_steps(learner.id, "A2")) == 1  # nothing new that day
+    # Content is still written ahead for the step that follows the light day.
+    runtime = pipeline.Runtime(tick_settings(), stores, fake_sender(telegram))
+    ahead = await pipeline.next_course_step(runtime, learner, back, msk(9, 0, back))
+    assert ahead is not None and ahead.step is not None and ahead.step.step_index == 2
+
+    await run_tick(stores, msk(9, 0, back + timedelta(days=1)))
+
+    # The light day ended the pause: the course goes on.
+    assert await _day_type(stores, learner, back + timedelta(days=1)) == "continue_topic"
+    steps = await stores.lessons.sent_steps(learner.id, "A2")
+    assert [(step.topic_id, step.step_index) for step in steps] == [(generated[0], 1), (generated[0], 2)]
+
+
+async def test_piled_up_reviews_take_a_day_and_then_the_course_moves(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram
+) -> None:
+    stores, learners, _ = fake_stores()
+    learner = started(learners)
+    await run_tick(stores, msk(9, 0))
+    await _has_a_card(stores, learner, f"{generated[0]}:singular", msk(10))
+    for number in range(REVIEW_DAY_DUE - 1):  # older items the learner owes a review on
+        draft = ItemDraft(
+            key=f"old_topic:item{number}",
+            topic_id="old_topic",
+            cefr="A2",
+            form="form",
+            function_ru="функция",
+            explanation_ru="объяснение",
+            sources=[{"title": "Source", "url": "https://englex.ru/old", "accessed_at": "2026-11-01"}],
+        )
+        item, _ = await stores.items.get_or_create(draft)
+        await stores.cards.review(learner.id, item.id, GOOD, msk(10), source="quiz", source_ref=f"old:{number}")
+    second, third = START + timedelta(days=1), START + timedelta(days=2)
+
+    await run_tick(stores, msk(12, 0, second))
+
+    record = await stores.plans.get(learner.id, second)
+    assert record is not None and record.plan is not None
+    assert (record.plan.day_type, record.plan.practice.quiz_size) == ("review_day", REVIEW_DAY_QUIZ)
+    assert telegram.of(SendPoll) and len(await stores.lessons.sent_steps(learner.id, "A2")) == 1
+
+    await run_tick(stores, msk(12, 0, third))
+
+    assert await _day_type(stores, learner, third) == "continue_topic"  # the debt is still there: never two in a row
+    assert len(await stores.lessons.sent_steps(learner.id, "A2")) == 2
+
+
+async def test_a_checkpoint_exam_comes_before_a_new_topic_once_a_block_has_settled(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram
+) -> None:
+    stores, learners, lessons = fake_stores()
+    learner = started(learners)
+    for offset in range(6):  # three topics of two steps each
+        await run_tick(stores, msk(9, 0, START + timedelta(days=offset)))
+    first, second, third = generated
+    exams = stores.exams
+    assert isinstance(exams, FakeExams) and exams.exams == {}  # no block was old enough on the way
+    checkpoint = START + timedelta(days=6)
+
+    await run_tick(stores, msk(9, 0, checkpoint))
+
+    assert await _day_type(stores, learner, checkpoint) == "exam"
+    [exam] = exams.exams.values()
+    assert exam.topic_ids == [first, second]  # the third was finished yesterday: too fresh to examine
+    assert lessons.rows[(learner.id, checkpoint)].topic_id == "exam" and len(telegram.of(SendPoll)) == 1
+    assert generated == [first, second, third]  # the new topic waits a day
+
+    await run_tick(stores, msk(9, 0, checkpoint + timedelta(days=1)))
+
+    assert await _day_type(stores, learner, checkpoint + timedelta(days=1)) == "new_topic"
+    assert len(generated) == 4 and len(exams.exams) == 1  # one exam a week at most
+
+
+async def test_a_step_asks_whether_it_was_clear_and_an_unclear_one_is_explained_again(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram
+) -> None:
+    stores, learners, _ = fake_stores()
+    learner = started(learners)
+    await run_tick(stores, msk(9, 0))
+    [step] = telegram.of(SendMessage)
+    assert [button.callback_data for button in step.reply_markup.inline_keyboard[0]] == [
+        f"fb:step:{START.isoformat()}:clear",
+        f"fb:step:{START.isoformat()}:unclear",
+    ]
+    assert await feedback.take(stores, learner, "step", START, "unclear", msk(10)) is not None
+    second, third = START + timedelta(days=1), START + timedelta(days=2)
+
+    await run_tick(stores, msk(9, 0, second))
+
+    assert await _day_type(stores, learner, second) == "reteach"  # no wrong answer was needed
+    await run_tick(stores, msk(9, 0, third))
+    assert await _day_type(stores, learner, third) == "continue_topic"  # explained again once, then on
+    steps = await stores.lessons.sent_steps(learner.id, "A2")
+    assert [(sent_step.step_index, sent_step.variant) for sent_step in steps] == [(1, "main"), (1, "alt"), (2, "main")]
+
+
 # --- exams -------------------------------------------------------------------------
 
 
@@ -836,3 +1121,61 @@ async def test_an_exam_day_runs_adaptively_scores_by_code_and_confirms_mastered_
     assert isinstance(knowledge, FakeKnowledge) and knowledge.marks[learner.id] == {topic: "confirmed"}
     keys = [a.question_key for a in finished.answers]
     assert len(keys) == len(set(keys)) >= 2  # adaptive, never the same question twice
+
+
+async def _an_exam_planned_for_tomorrow(run_tick: Tick, generated: list[str]) -> tuple[Stores, LearnerRecord, date]:
+    """A learner one step into the course whose next day is an exam on that step's topic."""
+    stores, learners, _ = fake_stores()
+    learner = started(learners)
+    await run_tick(stores, msk(9, 0))
+    tomorrow = START + timedelta(days=1)
+    exam_day = DayPlan(
+        learner_id=learner.id,
+        plan_date=tomorrow,
+        day_type="exam",
+        exam_topic_ids=[generated[0]],
+        source="agent",
+        created_at=msk(8),
+    )
+    await stores.plans.commit(exam_day, now=msk(8))
+    return stores, learner, tomorrow
+
+
+async def test_an_exam_whose_opening_send_failed_is_opened_again_on_the_next_tick(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram
+) -> None:
+    stores, learner, tomorrow = await _an_exam_planned_for_tomorrow(run_tick, generated)
+    outage = {"left": 1}
+
+    def the_opening_fails_once(method: Any) -> tuple[int, dict[str, Any]] | None:
+        if isinstance(method, SendMessage) and "экзамен" in method.text and outage["left"]:
+            outage["left"] -= 1
+            return 500, {"error_code": 500, "description": "Internal Server Error"}
+        return None
+
+    telegram.fail = the_opening_fails_once
+
+    assert await run_tick(stores, msk(9, 0, tomorrow)) == 0  # the day stays open: nothing was closed on a failure
+    assert (await stores.lessons.states([(learner.id, tomorrow)])) == {} and telegram.of(SendPoll) == []
+
+    assert await run_tick(stores, msk(9, 1, tomorrow)) == 1
+
+    exams = stores.exams
+    assert isinstance(exams, FakeExams) and len(exams.exams) == 1  # the same exam, now with its first question out
+    assert len(telegram.of(SendPoll)) == 1 and len(exams.polls) == 1
+    [state] = (await stores.lessons.states([(learner.id, tomorrow)])).values()
+    assert state.status == "skipped"
+    assert await run_tick(stores, msk(9, 2, tomorrow)) == 0  # the day is closed: no second question
+
+
+async def test_an_exam_day_for_a_chat_that_blocked_the_bot_deactivates_it(
+    run_tick: Tick, generated: list[str], fake_telegram: None, telegram: FakeTelegram
+) -> None:
+    stores, learner, tomorrow = await _an_exam_planned_for_tomorrow(run_tick, generated)
+    telegram.fail = blocked_by("42")
+
+    assert await run_tick(stores, msk(9, 0, tomorrow)) == 0
+
+    after = await stores.learners.get_by_id(learner.id)
+    assert after is not None and (after.is_active, after.deactivated_reason) == (False, "blocked")
+    assert await run_tick(stores, msk(9, 1, tomorrow)) == 0  # and is not tried again every minute

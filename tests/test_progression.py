@@ -67,6 +67,17 @@ def test_a_step_is_reteught_at_most_once() -> None:
     assert reteach_candidate(progress[FIRST], accuracy) is None  # already has an alt row
 
 
+def test_a_step_the_learner_called_unclear_is_reteught_without_waiting_for_answers() -> None:
+    progress = topic_progress([_step(FIRST, 1, 2, "s1"), _step(FIRST, 2, 2, "s2")])
+    assert reteach_candidate(progress[FIRST], {}, unclear={f"{FIRST}:s2"}) == "s2"
+    nxt = next_step(CURRICULUM, progress, set(), {}, unclear={f"{FIRST}:s2"})  # the topic is done: the re-teach is owed
+    assert nxt is not None and (nxt.topic.id, nxt.index, nxt.variant) == (FIRST, 2, "alt")
+    again = topic_progress([*progress[FIRST].sent, _step(FIRST, 2, 2, "s2", variant="alt")])
+    assert reteach_candidate(again[FIRST], {}, unclear={f"{FIRST}:s2"}) is None  # explained again once
+    moved_on = next_step(CURRICULUM, again, set(), {}, unclear={f"{FIRST}:s2"})
+    assert moved_on is not None and moved_on.topic.id == SECOND
+
+
 def test_skipped_topic_is_passed_over() -> None:
     nxt = next_step(CURRICULUM, {}, {FIRST}, {})
     assert nxt is not None and nxt.topic.id == SECOND

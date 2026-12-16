@@ -1,0 +1,22 @@
+# Delivers the alerts of deploy/prometheus/alerts.yml to the admin's Telegram chat.
+# The compose service replaces __ADMIN_CHAT_ID__ with ADMIN_CHAT_ID at start and writes
+# TELEGRAM_BOT_TOKEN to the token file, so no secret lives in this file.
+route:
+  receiver: telegram
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 6h
+
+receivers:
+  - name: telegram
+    telegram_configs:
+      - bot_token_file: /tmp/telegram_bot_token
+        chat_id: __ADMIN_CHAT_ID__
+        parse_mode: "" # plain text: an annotation can never break the markup
+        send_resolved: true
+        message: |-
+          {{ if eq .Status "firing" }}🔥{{ else }}✅{{ end }} {{ .CommonLabels.alertname }} ({{ .Status }})
+          {{ range .Alerts }}{{ .Annotations.summary }}
+          {{ with .Annotations.description }}{{ . }}
+          {{ end }}{{ end }}

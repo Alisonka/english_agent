@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
+from langgraph.store.memory import InMemoryStore
 from pydantic import ValidationError
-from sqlalchemy import update
 
 from english_agent.llm import AssistantTurn, ToolCall
-from english_agent.mentor_memory import Observation, can_move, evaluate_expectation, is_stale, write_dossier
-from english_agent.models.mentor import Expectation, Hypothesis, JournalEntry
+from english_agent.mentor_memory import Observation, can_move, evaluate_expectation, write_dossier
+from english_agent.models.mentor import Expectation, JournalEntry
 from english_agent.storage import (
     EvidenceRepo,
     InvalidCitationsError,
@@ -18,7 +19,7 @@ from english_agent.storage import (
     SessionFactory,
     session_scope,
 )
-from english_agent.storage.orm import ErrorRow, EvidenceRow, JournalEntryRow
+from english_agent.storage.orm import ErrorRow, EvidenceRow
 from fakes import ScriptedLLM
 
 NOW = datetime(2026, 11, 10, 20, 0, tzinfo=UTC)
@@ -62,30 +63,9 @@ def test_an_expectation_names_exactly_one_target() -> None:
         expectation(metric="accuracy", comparison="at_least", error_type="form")
 
 
-def hypothesis(status: str, last_evidence_at: datetime) -> Hypothesis:
-    return Hypothesis.model_validate(
-        {
-            "id": 1,
-            "learner_id": 1,
-            "statement_ru": "Не знает третью форму неправильных глаголов.",
-            "topic_id": None,
-            "item_ids": [],
-            "evidence_ids": [1],
-            "status": status,
-            "opened_at": last_evidence_at,
-            "last_evidence_at": last_evidence_at,
-            "closed_at": None,
-        }
-    )
-
-
-def test_hypothesis_moves_and_staleness() -> None:
+def test_a_hypothesis_only_moves_forward() -> None:
     assert can_move("open", "probing") and can_move("probing", "confirmed") and can_move("open", "refuted")
     assert not can_move("probing", "open") and not can_move("confirmed", "refuted") and not can_move("stale", "open")
-
-    assert is_stale(hypothesis("probing", NOW - timedelta(days=14)), NOW)
-    assert not is_stale(hypothesis("probing", NOW - timedelta(days=13)), NOW)
-    assert not is_stale(hypothesis("confirmed", NOW - timedelta(days=30)), NOW)  # closed ones stay as they are
 
 
 def entry(entry_id: int, outcome: str | None) -> JournalEntry:
@@ -182,13 +162,13 @@ async def seed(sessions: SessionFactory) -> tuple[int, int, list[int]]:
 
 async def test_journal_rejects_bad_citations_and_code_checks_due_expectations(sessions: SessionFactory) -> None:
     learner, _, ids = await seed(sessions)
-    memory = MentorMemoryRepo(sessions)
+    memory = MentorMemoryRepo(InMemoryStore(), EvidenceRepo(sessions))
 
     with pytest.raises(InvalidCitationsError) as rejected:
-        await memory.add_entry(learner, decision="d", reason="r", evidence_ids=[ids[0], ids[4], 99999])
+        await memory.add_entry(learner, decision="d", reason="r", evidence_ids=[ids[0], ids[4], 99999], now=NOW)
     assert rejected.value.ids == [ids[4], 99999]  # another learner's, and one that does not exist
     with pytest.raises(InvalidCitationsError):
-        await memory.add_entry(learner, decision="d", reason="r", evidence_ids=[])
+        await memory.add_entry(learner, decision="d", reason="r", evidence_ids=[], now=NOW)
 
     written = await memory.add_entry(
         learner,
@@ -196,11 +176,9 @@ async def test_journal_rejects_bad_citations_and_code_checks_due_expectations(se
         reason="Ошибки формы.",
         evidence_ids=[ids[1]],
         expectation=expectation(error_type="form", due_on=date(2026, 11, 12)),
+        now=NOW,  # before the answers it expects
     )
-    await memory.add_entry(learner, decision="Без ожидания.", reason="r", evidence_ids=[ids[0]])
-    async with session_scope(sessions) as session:
-        # The entries were written before the answers they expect (those come after NOW).
-        await session.execute(update(JournalEntryRow).values(created_at=NOW))
+    await memory.add_entry(learner, decision="Без ожидания.", reason="r", evidence_ids=[ids[0]], now=NOW)
 
     assert await memory.check_due_expectations(date(2026, 11, 11), NOW) == 0  # not due yet
     assert await memory.check_due_expectations(date(2026, 11, 12), NOW) == 1
@@ -214,7 +192,7 @@ async def test_journal_rejects_bad_citations_and_code_checks_due_expectations(se
 
 async def test_hypotheses_follow_the_rules_and_go_stale(sessions: SessionFactory) -> None:
     learner, other, ids = await seed(sessions)
-    memory = MentorMemoryRepo(sessions)
+    memory = MentorMemoryRepo(InMemoryStore(), EvidenceRepo(sessions))
     opened = await memory.open_hypothesis(learner, statement_ru="Форма глагола.", evidence_ids=[ids[1]], now=NOW)
     old = await memory.open_hypothesis(
         learner, statement_ru="Перенос с русского.", evidence_ids=[ids[0]], now=NOW - timedelta(days=20)
@@ -234,9 +212,28 @@ async def test_hypotheses_follow_the_rules_and_go_stale(sessions: SessionFactory
     assert old.status == "open"
 
 
+async def test_parallel_notes_of_one_turn_get_their_own_ids() -> None:
+    learner, other, ids = 1, 2, [1]
+    note: dict[str, Any] = {"reason": "r", "evidence_ids": ids, "now": NOW}
+
+    class Cited:
+        async def invalid_citations(self, learner_id: int, evidence_ids: list[int]) -> list[int]:
+            await asyncio.sleep(0)
+            return []
+
+        async def observations(self, *args: Any) -> list[Observation]:
+            return []
+
+    memory = MentorMemoryRepo(InMemoryStore(), Cited())
+    written = await asyncio.gather(*(memory.add_entry(learner, decision=f"d{n}", **note) for n in range(5)))
+
+    assert sorted(entry.id for entry in written) == [1, 2, 3, 4, 5]
+    assert len(await memory.entries(learner)) == 5 and await memory.entries(other) == []
+
+
 async def test_the_newest_dossier_is_the_learners(sessions: SessionFactory) -> None:
     learner, _, _ = await seed(sessions)
-    memory = MentorMemoryRepo(sessions)
+    memory = MentorMemoryRepo(InMemoryStore(), EvidenceRepo(sessions))
     draft = {"summary_ru": "s", "tried_ru": [], "helped_ru": []}
     llm = ScriptedLLM([AssistantTurn(content=None, tool_calls=[ToolCall("d", "submit_dossier", draft)])] * 2)
     first = await write_dossier(llm, learner, [entry(1, None)], None, NOW)

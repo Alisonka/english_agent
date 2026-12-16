@@ -1,19 +1,19 @@
 """Practice after the daily lesson: the quiz an hour later, the translation task in the evening.
 
-`run_practice_tick` runs every few minutes in the server app's scheduler and sends whatever is
-due to every learner, on the learner's own schedule. All state lives in `practice_deliveries`: a
-block is claimed in the database before it is sent, so a restart or an overlapping tick never
-sends it twice. A block that failed half-way stays claimed and is not retried (a duplicate quiz
-is worse than a missing one). One learner's failure (a blocked bot, say) never stops the others.
+The `deliver_practice` job sends one learner the block that is due, on the learner's own
+schedule. All state lives in `practice_deliveries`: a block is claimed in the database before it
+is sent, so a restart or a job run twice never sends it twice. A block that failed half-way stays
+claimed and is not retried (a duplicate quiz is worse than a missing one).
 
 What a block asks besides today's step is the Planner's choice (`planner.py`) from the learner's
 own cards: due reviews, weak items, what went wrong in the morning's quiz; questions asked in the
-last `ASKED_WINDOW` are avoided while a bank has others.
+last `ASKED_WINDOW` are avoided while a bank has others, and among the rest a quiz takes the ones
+whose difficulty suits this learner's ability (`_chances`) and what they said about their last quiz.
 """
 
 from __future__ import annotations
 
-import asyncio
+import html
 import logging
 import random
 from collections.abc import Callable
@@ -24,8 +24,11 @@ from aiogram.types import ForceReply
 from sqlalchemy.exc import SQLAlchemyError
 
 from english_agent.config import Settings
+from english_agent.feedback import FRESH, quiz_aim
 from english_agent.items import core_item_from_lesson, step_item_from
+from english_agent.knowledge import probability, question_key, start_ability, start_difficulty, topic_meta
 from english_agent.logs import bind
+from english_agent.models.plan import PracticeDirective
 from english_agent.models.practice import QuizQuestion
 from english_agent.models.schedule import local_now
 from english_agent.models.storage import (
@@ -37,10 +40,13 @@ from english_agent.models.storage import (
     PracticeKind,
 )
 from english_agent.planner import Candidate, Pick, plan_quiz, plan_translation
-from english_agent.planning import practice_due
 from english_agent.practice_select import (
+    TODAY_QUESTIONS,
+    Chance,
     StepBank,
+    TaggedQuestion,
     assemble_quiz,
+    assemble_review_quiz,
     assemble_translation,
     bank_from_lesson,
     bank_from_record,
@@ -54,7 +60,7 @@ from english_agent.tracing import get_tracer
 from english_agent.versions import SCHEMA_VERSIONS, build_provenance
 
 TRANSLATION_PLACEHOLDER = "1. … 2. … 3. …"
-_CONCURRENT_LEARNERS = 16  # sends are rate-limited anyway; this bounds open DB transactions
+REVIEW_TITLE = "Повторение"  # the quiz of a day without a step has no step title to carry
 ASKED_WINDOW = timedelta(days=60)  # questions asked within this long are kept for later days
 _EXTRA_LOOKUPS = 5  # past its slots, how many more planned items to try when one has no bank
 
@@ -113,11 +119,11 @@ async def _send_quiz(
     practice: PracticeStore,
     delivery_id: int,
     chat_id: str,
-    title_en: str,
+    title: str,
     block: PracticeBlock,
     rng: random.Random,
 ) -> list[int]:
-    message_ids = [await sender.send_text(chat_id, render_quiz_intro(title_en, len(block.questions)))]
+    message_ids = [await sender.send_text(chat_id, render_quiz_intro(title, len(block.questions)))]
     for position, chosen in enumerate(block.questions):
         question = shuffle_options(chosen.question, rng)
         message_id, poll_id = await sender.send_poll(
@@ -143,12 +149,20 @@ async def _send_quiz(
 MAX_PROBES = 2
 
 
+async def _directive(stores: Stores, learner_id: int, day: date) -> PracticeDirective:
+    """What the day's committed plan asks of its practice; the defaults when it has no plan."""
+    day_plan = await stores.plans.get(learner_id, day)
+    return day_plan.plan.practice if day_plan is not None and day_plan.plan is not None else PracticeDirective()
+
+
 async def _with_probes(
-    stores: Stores, learner: LearnerRecord, record: LessonRecord, block: PracticeBlock
+    stores: Stores, learner: LearnerRecord, directive: PracticeDirective, block: PracticeBlock
 ) -> PracticeBlock:
-    """The day plan's probe questions take the last review slots (today's questions stay)."""
-    day_plan = await stores.plans.get(learner.id, record.lesson_date)
-    keys = day_plan.plan.practice.probe_question_keys if day_plan is not None and day_plan.plan is not None else []
+    """The day plan's probe questions take the last review slots (today's questions stay).
+
+    With no review slot left they join the quiz, unless that would pass the plan's `quiz_size`.
+    """
+    keys = directive.probe_question_keys
     found = [e for e in await stores.exercises.get(keys[:MAX_PROBES]) if e.learner_id in (None, learner.id)]
     if not found:
         return block
@@ -158,10 +172,10 @@ async def _with_probes(
     ]
     questions = list(block.questions)
     for probe in probes:
-        replaceable = [n for n, question in enumerate(questions) if question.source != "today"]
+        replaceable = [n for n, q in enumerate(questions) if q.source != "today" and q.reason != "probe"]
         if replaceable:
             questions[replaceable[-1]] = probe
-        else:
+        elif directive.quiz_size is None or len(questions) < directive.quiz_size:
             questions.append(probe)
     return block.model_copy(update={"questions": questions})
 
@@ -239,6 +253,29 @@ async def _day(stores: Stores, learner: LearnerRecord, record: LessonRecord, now
     )
 
 
+async def _chances(stores: Stores, learner: LearnerRecord, banks: list[StepBank]) -> Chance:
+    """How likely this learner is to answer each question of `banks` right.
+
+    P = logistic(ability + the topic's tag offsets - the question's difficulty): the ability every
+    graded answer moves, and the difficulty calibrated on every learner who met the question (the
+    Critic's estimate or the topic's level until then). Selection aims it at `TARGET_SUCCESS`.
+    """
+    ability = await stores.knowledge.ability(learner.id)
+    overall = ability.overall if ability is not None else start_ability(learner.cefr)
+    offsets = ability.tags if ability is not None else {}
+    keys = {question_key(q.item_key, q.question.question) for bank in banks for q in bank.questions}
+    stats = await stores.knowledge.questions(sorted(keys))
+
+    def chance(tagged: TaggedQuestion) -> float:
+        meta = topic_meta(tagged.item_key.partition(":")[0])
+        stat = stats.get(question_key(tagged.item_key, tagged.question.question))
+        difficulty = stat.difficulty if stat is not None else start_difficulty(meta, "quiz")
+        tags = [offsets[tag] for tag in (meta.tags if meta is not None else ()) if tag in offsets]
+        return probability(overall, tags, difficulty)
+
+    return chance
+
+
 async def _banks_for(
     stores: Stores,
     learner: LearnerRecord,
@@ -287,18 +324,28 @@ async def deliver_practice_for(
     today_bank = day.today
     rng = rng or random.Random()
     asked = await stores.practice.asked(learner.id, now - ASKED_WINDOW)
+    directive = await _directive(stores, learner.id, record.lesson_date)
+    focus = day.focus | frozenset(directive.focus_item_keys)
     if kind == "quiz":
-        plan = plan_quiz(day.candidates, now, focus=day.focus)
+        plan = plan_quiz(day.candidates, now, focus=focus)
         picks = [plan.previous] if plan.previous is not None else []
+        slots = plan.review_slots
+        if directive.quiz_size is not None:  # the plan's size decides how many reviews fit beside today's
+            room = max(0, directive.quiz_size - TODAY_QUESTIONS)
+            picks = picks[:room]
+            slots = min(len(plan.reviews), room - len(picks))
         chosen = await _banks_for(stores, learner, day, picks, len(picks), lambda bank: bool(bank.own_questions))
-        chosen += await _banks_for(
-            stores, learner, day, plan.reviews, plan.review_slots, lambda bank: bool(bank.own_questions)
+        chosen += await _banks_for(stores, learner, day, plan.reviews, slots, lambda bank: bool(bank.own_questions))
+        chance = await _chances(stores, learner, [today_bank, *(bank for _, bank in chosen)])
+        aim = quiz_aim(await stores.evidence.of_kind(learner.id, "feedback", now - FRESH))
+        assembled = assemble_quiz(
+            today_bank, chosen, asked=asked, rng=rng, size=directive.quiz_size, chance=chance, aim=aim
         )
-        block = await _with_probes(stores, learner, record, assemble_quiz(today_bank, chosen, asked=asked, rng=rng))
+        block = await _with_probes(stores, learner, directive, assembled)
         item_count = len(block.questions)
     else:
         wrong = await stores.practice.wrong_quiz_items(record.id)
-        ranked = plan_translation(day.candidates, now, wrong_today=wrong, focus=day.focus)
+        ranked = plan_translation(day.candidates, now, wrong_today=wrong, focus=focus)
         other = await _banks_for(stores, learner, day, ranked, 1, lambda bank: bool(bank.sentences))
         block = assemble_translation(today_bank, other[0] if other else None, asked=asked, rng=rng)
         item_count = len(block.sentences)
@@ -324,6 +371,77 @@ async def deliver_practice_for(
             message_ids = [await sender.send_text(chat_id, text, reply_markup=reply_markup)]
     await stores.practice.mark_sent(delivery.id, message_ids)
     return kind
+
+
+async def deliver_review_day(
+    sender: Sender,
+    stores: Stores,
+    learner: LearnerRecord,
+    record: LessonRecord,
+    now: datetime,
+    *,
+    size: int,
+    intro: str = "",
+    explain_empty: bool = True,
+    rng: random.Random | None = None,
+) -> int:
+    """The quiz of a day without a step, from the learner's own cards; how many questions went out.
+
+    `record` is the day's row (`LessonStore.record_practice_day`, or a step day closed without its
+    step): the block is claimed on it, once. `intro` opens the quiz; with nothing to ask it is
+    sent alone unless `explain_empty` is off.
+    """
+    rng = rng or random.Random()
+    cards = await stores.cards.memory(learner.id, now)
+    accuracy = await stores.cards.item_accuracy(learner.id, [card.item_id for card in cards])
+    candidates = [
+        Candidate(
+            item_id=card.item_id,
+            item_key=card.item_key,
+            same_topic=False,
+            due_at=card.due_at,
+            retrievability=card.retrievability,
+            accuracy=accuracy.get(card.item_id),
+        )
+        for card in cards
+    ]
+    latest = await stores.profiles.latest(learner.id)
+    reflection = current_reflection(latest.profile if latest is not None else None, now)
+    directive = await _directive(stores, learner.id, record.lesson_date)
+    focus = (reflection.focus_keys if reflection is not None else frozenset()) | frozenset(directive.focus_item_keys)
+    picks: list[tuple[Pick, StepBank]] = []
+    for pick in plan_quiz(candidates, now, focus=focus).reviews[: size + _EXTRA_LOOKUPS]:
+        if len(picks) >= size:
+            break
+        taught = await stores.lessons.taught_step(learner.id, pick.candidate.item_key)
+        bank = bank_from_record(taught, pick.candidate.item_id) if taught is not None else None
+        if bank is not None and bank.own_questions:
+            picks.append((pick, bank))
+    asked = await stores.practice.asked(learner.id, now - ASKED_WINDOW)
+    chance = await _chances(stores, learner, [bank for _, bank in picks])
+    aim = quiz_aim(await stores.evidence.of_kind(learner.id, "feedback", now - FRESH))
+    quiz = assemble_review_quiz(picks, size, asked=asked, rng=rng, chance=chance, aim=aim)
+    block = await _with_probes(stores, learner, directive, quiz)
+    chat_id = learner.telegram_chat_id
+    if not block.questions:
+        if intro and explain_empty:
+            await sender.send_text(chat_id, html.escape(intro, quote=False))
+        return 0
+    provenance = build_provenance(component="planner", schema_version=SCHEMA_VERSIONS["practice_block"])
+    block = block.model_copy(
+        update={"provenance": provenance, "profile_version": latest.version if latest is not None else None}
+    )
+    delivery = await stores.practice.claim_delivery(
+        record.id, "quiz", len(block.questions), payload=block.model_dump(mode="json")
+    )
+    if delivery is None:
+        return 0
+    message_ids: list[int] = []
+    if intro:
+        message_ids.append(await sender.send_text(chat_id, html.escape(intro, quote=False)))
+    message_ids += await _send_quiz(sender, stores.practice, delivery.id, chat_id, REVIEW_TITLE, block, rng)
+    await stores.practice.mark_sent(delivery.id, message_ids)
+    return len(block.questions)
 
 
 async def deliver_practice_to(
@@ -352,36 +470,3 @@ async def deliver_practice_to(
         if kind is not None:
             log.info("practice sent: %s", kind)
         return kind
-
-
-async def deliver_due_practice(
-    sender: Sender,
-    settings: Settings,
-    stores: Stores,
-    now: datetime,
-    *,
-    rng: random.Random | None = None,
-) -> list[tuple[str, PracticeKind]]:
-    """Send, in this process, every learner the practice block due at `now` (local runs and tests).
-
-    The server does the same through the job queue: the scheduler enqueues one `deliver_practice`
-    job per learner `planning.practice_due` lets through. Returns (chat id, kind) of each block sent.
-    """
-    learners = await stores.learners.list_active()
-    today = {learner.id: local_now(learner.timezone, now).date() for learner in learners}
-    states = await stores.lessons.states([(learner.id, today[learner.id]) for learner in learners])
-    claimed = await stores.practice.delivered_kinds([state.lesson_id for state in states.values()])
-    due = []
-    for learner in learners:
-        state = states.get((learner.id, today[learner.id]))
-        kinds = claimed.get(state.lesson_id, set()) if state is not None else set()
-        if practice_due(learner, state, kinds, now, settings):
-            due.append(learner)
-    gate = asyncio.Semaphore(_CONCURRENT_LEARNERS)
-
-    async def one(learner: LearnerRecord) -> PracticeKind | None:
-        async with gate:
-            return await deliver_practice_to(sender, settings, stores, learner, today[learner.id], now, rng)
-
-    kinds_sent = await asyncio.gather(*(one(learner) for learner in due))
-    return [(learner.telegram_chat_id, kind) for learner, kind in zip(due, kinds_sent, strict=True) if kind is not None]

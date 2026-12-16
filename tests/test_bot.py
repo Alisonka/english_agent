@@ -2,29 +2,49 @@
 
 from __future__ import annotations
 
-import asyncio
-from datetime import date, time
+from datetime import UTC, date, datetime, time
 from typing import Any
 
 import pytest
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
+from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText, SendMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.memory import InMemoryStore
 
 from conftest import lesson_payload
+from english_agent.bot import handlers
 from english_agent.bot.app import build_dispatcher
-from english_agent.bot.deps import BotDeps, InProcessJobs
-from english_agent.bot.handlers import DISPUTED, parse_interests
+from english_agent.bot.deps import BotDeps
+from english_agent.bot.handlers import (
+    DISPUTED,
+    FEEDBACK_THANKS,
+    FORGET_CANCELLED,
+    FORGET_PROMPT,
+    FORGOTTEN,
+    NEXT_LESSON_SOON,
+    NEXT_LESSON_TODAY,
+    NEXT_LESSON_TOMORROW,
+    NO_PLAN_YET,
+    NOTHING_TO_FORGET,
+    RESUMED,
+    UNCLEAR_AGAIN,
+    UNCLEAR_ASK,
+    parse_interests,
+)
 from english_agent.config import Settings
 from english_agent.grading import Grader, grade_answer, refresh_profile_safely
 from english_agent.models.curriculum import load_curriculum
 from english_agent.models.exam import PoolQuestion
 from english_agent.models.lesson import Lesson
+from english_agent.models.plan import DayPlan
 from english_agent.models.practice import QuizQuestion, TranslationGrade
+from english_agent.models.schedule import local_today
 from english_agent.models.storage import LearnerRecord
 from english_agent.paths import available_cefr_levels
 from english_agent.pipeline import resolve_cefr
 from english_agent.storage import Stores
+from english_agent.storage.graphs import GraphStorage
 from english_agent.telegram.sender import Sender
-from fakes import FakeLearners, FakePractice, FakeProfiles, fake_practice, fake_profiles, fake_stores
+from fakes import FakeEvidence, FakeLearners, FakePractice, FakeProfiles, fake_practice, fake_profiles, fake_stores
 from samples import QUIZ
 from telegram_fake import FakeTelegram, fake_bot, update
 
@@ -83,14 +103,21 @@ class InlineJobs:
 
 
 class Harness:
-    def __init__(self, stores: Stores | None = None, *, available: list[str] | None = None, grade: Grader = good_grade):
+    def __init__(
+        self,
+        stores: Stores | None = None,
+        *,
+        available: list[str] | None = None,
+        grade: Grader = good_grade,
+        graphs: GraphStorage | None = None,
+    ) -> None:
         self.stores = stores or fake_stores()[0]
         self.telegram = FakeTelegram()
         self.bot = fake_bot(self.telegram)
         sender = Sender(self.bot)
         self.jobs = InlineJobs(self.stores, sender, grade)
         settings = Settings(_env_file=None, telegram_bot_token="123:TOKEN", timezone="Europe/Moscow")
-        deps = BotDeps(settings, self.stores, sender, self.jobs, available or ["A2", "B1"])
+        deps = BotDeps(settings, self.stores, sender, self.jobs, available or ["A2", "B1"], graphs)
         self.dispatcher = build_dispatcher(deps)
         self._update_id = 0
 
@@ -258,6 +285,72 @@ async def test_pause_and_resume() -> None:
     assert bot.learners.by_chat["42"].receives_lessons
 
 
+async def test_resume_says_when_the_next_lesson_comes(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime(2026, 11, 6, 6, 30, tzinfo=UTC)  # 09:30 in Moscow
+
+    monkeypatch.setattr(handlers, "datetime", Clock)
+    bot = Harness()
+    student = bot.learners.started("42", date(2026, 11, 1))  # lessons at 09:00: the send window is open
+
+    await bot.text("/resume")
+    assert bot.telegram.texts[-1] == RESUMED + NEXT_LESSON_SOON
+
+    await bot.text("/time 12:00")
+    await bot.text("/resume")
+    assert bot.telegram.texts[-1] == RESUMED + NEXT_LESSON_TODAY.format(at=time(12, 0))
+
+    # The morning the course paused a silent learner closed the day: resuming brings tomorrow's lesson.
+    await bot.stores.lessons.record_practice_day(
+        student.id, date(2026, 11, 6), day_type="paused", cefr="A2", curriculum_version=1
+    )
+    await bot.text("/resume")
+    assert bot.telegram.texts[-1] == RESUMED + NEXT_LESSON_TOMORROW.format(at=time(12, 0))
+
+
+async def test_forget_asks_first_and_deletes_only_on_yes() -> None:
+    bot = Harness()
+    await bot.text("/forget")
+    assert bot.telegram.texts == [NOTHING_TO_FORGET]  # the command itself creates nobody
+    await bot.text("/start")
+
+    await bot.text("/forget")
+    question = bot.telegram.of(SendMessage)[-1]
+    assert question.text == FORGET_PROMPT
+    assert [row[0].callback_data for row in question.reply_markup.inline_keyboard] == ["forget:yes", "forget:no"]
+
+    await bot.tap("forget:no")
+    assert bot.telegram.texts[-1] == FORGET_CANCELLED and "42" in bot.learners.by_chat
+
+    await bot.tap("forget:yes")
+    answer = bot.telegram.calls[-1]
+    assert isinstance(answer, EditMessageText) and answer.text == FORGOTTEN and answer.reply_markup is None
+    assert bot.learners.by_chat == {}
+
+    await bot.tap("forget:yes")  # the button of an old copy of the question
+    assert bot.telegram.texts[-1] == NOTHING_TO_FORGET
+
+
+async def test_forget_erases_what_the_graphs_saved_before_the_learner() -> None:
+    erased: list[tuple[int, bool]] = []
+
+    class Graphs(GraphStorage):
+        async def erase_learner(self, learner_id: int) -> None:
+            erased.append((learner_id, "42" in bot.learners.by_chat))
+
+    bot = Harness(graphs=Graphs(InMemorySaver(), InMemoryStore()))
+    await bot.text("/start")
+    learner = bot.learners.by_chat["42"]
+
+    await bot.tap("forget:no")
+    assert erased == []
+    await bot.tap("forget:yes")
+    assert erased == [(learner.id, True)]  # while the row still says whose threads they are
+    assert bot.learners.by_chat == {}
+
+
 async def test_status_shows_the_settings() -> None:
     bot = Harness()
     await bot.learners.set_cefr("42", "B1")
@@ -354,6 +447,55 @@ async def test_quiz_summary_comes_after_the_last_answer_and_refreshes_the_profil
     assert record.profile.cefr == "A2"
 
 
+def words(stores: Stores) -> list[tuple[str, str]]:
+    """What the learner said with the feedback buttons, as (about, word)."""
+    evidence = stores.evidence
+    assert isinstance(evidence, FakeEvidence)
+    return [
+        (str(row.payload["about"]), str(row.payload["value"])) for row in evidence.records if row.kind == "feedback"
+    ]
+
+
+async def test_the_quiz_result_asks_how_hard_it_was_and_takes_the_first_word() -> None:
+    stores, _ = await practice_stores()
+    bot = Harness(stores)
+    for poll, option in (("p0", 1), ("p1", 0), ("p2", 1)):
+        await bot.vote(poll, option)
+    [summary] = bot.telegram.of(SendMessage)
+    assert [button.callback_data for button in summary.reply_markup.inline_keyboard[0]] == [
+        "fb:quiz:2026-11-06:easy",
+        "fb:quiz:2026-11-06:ok",
+        "fb:quiz:2026-11-06:hard",
+    ]
+
+    await bot.tap("fb:quiz:2026-11-06:hard")
+
+    assert words(stores) == [("quiz", "hard")]
+    assert bot.telegram.of(AnswerCallbackQuery)[-1].text == FEEDBACK_THANKS["quiz", "hard"]
+    [cleared] = bot.telegram.of(EditMessageReplyMarkup)  # the buttons go away with the first press
+    assert (cleared.message_id, cleared.reply_markup) == (7, None)
+
+    await bot.tap("fb:quiz:2026-11-06:easy")  # a second press, from a copy of the buttons still on a screen
+
+    assert words(stores) == [("quiz", "hard")] and bot.telegram.of(AnswerCallbackQuery)[-1].text is None
+
+
+async def test_an_unclear_step_is_answered_with_what_happens_next() -> None:
+    stores, _ = await practice_stores()
+    bot = Harness(stores)
+
+    await bot.tap("fb:step:2026-11-06:unclear")
+
+    assert words(stores) == [("step", "unclear")]
+    assert bot.telegram.texts == [f"{UNCLEAR_AGAIN} {UNCLEAR_ASK}"]
+
+    await bot.tap("fb:step:2026-11-06:unclear")
+    await bot.tap("fb:step:2026-11-07:unclear")  # a day the learner has no lesson on
+    await bot.tap("fb:step:2026-11-06:hard")  # not a word on a step
+
+    assert words(stores) == [("step", "unclear")] and len(bot.telegram.texts) == 1
+
+
 async def test_retracted_vote_is_ignored() -> None:
     stores, practice = await practice_stores()
     await Harness(stores).vote("p0")
@@ -420,44 +562,36 @@ async def test_dispute_flags_the_grade() -> None:
 # --- background jobs of the bot process -------------------------------------------
 
 
-async def test_in_process_jobs_run_in_the_background_and_drain() -> None:
-    stores, practice = await practice_stores()
-    task = await practice.open_translation("42")
-    assert task is not None
-    answer = await practice.start_translation_answer(task.delivery.id, task.learner_id, "There is a window.")
-    assert answer is not None
-    telegram = FakeTelegram()
-    jobs = InProcessJobs(stores, Sender(fake_bot(telegram)), good_grade)
+async def test_why_answers_with_the_reason_of_todays_plan() -> None:
+    bot = Harness()
+    await bot.text("/why")
+    assert bot.telegram.texts[-1] == NO_PLAN_YET
 
-    await jobs.grade_translation(answer.id)
-    assert jobs.pending == 1  # handed off: the handler returns at once
-    await jobs.drain(timeout=5)
+    learner = bot.learners.by_chat["42"]
+    today = local_today(learner.timezone, datetime.now(UTC))
+    plan = DayPlan(
+        learner_id=learner.id,
+        plan_date=today,
+        day_type="review_day",
+        explanation_ru="Накопились повторения: сегодня без новой темы <совсем>.",
+        source="agent",
+        created_at=datetime.now(UTC),
+    )
+    await bot.stores.plans.commit(plan, now=datetime.now(UTC))
+    await bot.text("/why")
+    assert bot.telegram.texts[-1] == "Накопились повторения: сегодня без новой темы &lt;совсем&gt;."
 
-    assert practice.translation_answers[answer.id].status == "graded"
-    assert jobs.pending == 0
 
+async def test_progress_answers_from_the_tables_and_a_new_learner_hears_there_is_none_yet() -> None:
+    bot = Harness()
+    await bot.text("/progress")
+    assert bot.telegram.texts == ["Пока нечего показать: прогресс появится после первого урока и квиза."]
 
-async def test_draining_cancels_jobs_that_overrun() -> None:
     stores, _ = await practice_stores()
-    started: list[bool] = []
-
-    async def slow(lesson: Lesson, text: str) -> TranslationGrade:
-        started.append(True)
-        await asyncio.sleep(60)
-        raise AssertionError("never finishes")
-
-    practice = fake_practice(stores)
-    task = await practice.open_translation("42")
-    assert task is not None
-    answer = await practice.start_translation_answer(task.delivery.id, task.learner_id, "x")
-    assert answer is not None
-    jobs = InProcessJobs(stores, Sender(fake_bot(FakeTelegram())), slow)
-    await jobs.grade_translation(answer.id)
-    await asyncio.sleep(0)
-    await jobs.drain(timeout=0.01)
-
-    assert started and jobs.pending == 0
-    assert practice.translation_answers[answer.id].status == "pending"  # left for a later retry
+    studied = Harness(stores)
+    await studied.vote("p0", 1)
+    await studied.text("/progress")
+    assert studied.telegram.texts[-1].startswith("📊 <b>Твой прогресс</b> · уровень A2")
 
 
 async def test_ask_needs_a_question_and_hands_it_to_the_interlocutor() -> None:

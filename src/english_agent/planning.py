@@ -8,13 +8,16 @@ are tested across time zones and failure states without a database.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 from english_agent.config import Settings
 from english_agent.models.schedule import in_daily_window, local_now
 from english_agent.models.storage import LearnerRecord, LessonState, PracticeKind
 
 MAX_RETRY_BACKOFF_MINUTES = 60
+SUNDAY = 6
+DIGEST_TIME = time(20, 0)  # the weekly digest goes out on Sunday evening, the learner's own time
+DIGEST_HOURS = 2  # and is not sent later than this: a restart inside the window still sends it
 
 
 def retry_backoff(attempts: int) -> timedelta:
@@ -49,6 +52,36 @@ def lesson_due(learner: LearnerRecord, state: LessonState | None, now: datetime,
     if state.status == "failed":
         return state.attempts < settings.job_max_attempts and now >= state.claimed_at + retry_backoff(state.attempts)
     return now >= state.claimed_at + timedelta(minutes=settings.lesson_claim_stale_minutes)
+
+
+def lesson_still_comes_today(
+    learner: LearnerRecord, state: LessonState | None, now: datetime, settings: Settings
+) -> bool:
+    """Whether a learner who receives lessons (again) still gets one today: what /resume tells them.
+
+    Not when the day's row is closed (the lesson went out, or the day was skipped), nor once the
+    send window of `lesson_due` has passed.
+    """
+    if state is not None and state.status in ("sent", "skipped"):
+        return False
+    local = local_now(learner.timezone, now)
+    start = learner.lesson_send_time.hour * 60 + learner.lesson_send_time.minute
+    return local.hour * 60 + local.minute < min(start + settings.lesson_catch_up_hours * 60, 24 * 60)
+
+
+def digest_due(learner: LearnerRecord, now: datetime) -> date | None:
+    """The Sunday whose weekly digest is due for the learner at `now`, or None.
+
+    Once a week: `digest_sent_on` is the claim the job takes before it sends.
+    """
+    if not learner.receives_lessons:
+        return None
+    local = local_now(learner.timezone, now)
+    if local.weekday() != SUNDAY or not in_daily_window(local, DIGEST_TIME, DIGEST_HOURS):
+        return None
+    if learner.digest_sent_on is not None and learner.digest_sent_on >= local.date():
+        return None
+    return local.date()
 
 
 def practice_due(

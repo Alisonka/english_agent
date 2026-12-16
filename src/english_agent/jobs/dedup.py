@@ -34,7 +34,7 @@ class RedisDeduper:
 
 
 class LocalDeduper:
-    """The same rules in memory, for one process (tests, a bot without Redis)."""
+    """The same rules in memory, for one process (tests)."""
 
     def __init__(self) -> None:
         self._until: dict[str, float] = {}
@@ -86,6 +86,10 @@ def exam_key(exam_id: int) -> str:
 
 def arbiter_key(answer_id: int) -> str:
     return f"arbiter:{answer_id}"
+
+
+def digest_key(learner_id: int, day: date) -> str:
+    return f"digest:{learner_id}:{day.isoformat()}"
 
 
 def mentor_key(learner_id: int, day: date) -> str:

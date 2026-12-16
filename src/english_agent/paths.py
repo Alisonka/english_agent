@@ -39,7 +39,3 @@ def available_cefr_levels() -> list[str]:
 
 def goldens_v1_yaml_path() -> Path:
     return repo_root() / "evals" / "datasets" / "goldens-v1.yaml"
-
-
-def goldens_v1_jsonl_path() -> Path:
-    return repo_root() / "evals" / "datasets" / "goldens-v1.jsonl"

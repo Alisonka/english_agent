@@ -1,8 +1,11 @@
 """The TaskIQ broker and scheduler. Imported by the worker, the scheduler and the bot.
 
-Redis Streams with a consumer group: a message is acknowledged after its job ran, and one a
-dead worker never acknowledged is handed to another after JOB_IDLE_TIMEOUT. Without REDIS_URL
-(tests, a quick local run) the broker is in-memory and runs jobs in the calling process.
+Three Redis Streams, one per kind of waiting, so no kind queues behind another: a grade never
+waits for a wave of quizzes, a lesson never waits for a content run. Each task names its stream in
+the `queue_name` label and a worker reads the one `JOB_QUEUE` selects. Each stream has a consumer
+group: a message is acknowledged after its job ran, and one a dead worker never acknowledged is
+handed to another after JOB_IDLE_TIMEOUT. Without REDIS_URL (tests, a quick local run) the broker
+is in-memory and runs jobs in the calling process.
 """
 
 from __future__ import annotations
@@ -19,7 +22,10 @@ from english_agent.logs import configure_logging
 from english_agent.metrics import serve_metrics
 from english_agent.tracing import configure_tracing
 
-QUEUE = "english_agent"
+BATCH_QUEUE = "english_agent"  # long model work: content, the Mentor, profile reflections
+DELIVERY_QUEUE = "english_agent:delivery"  # scheduled sends, thousands in the same minute: lessons, practice
+INTERACTIVE_QUEUE = "english_agent:interactive"  # a learner is waiting, or the clock is: seconds matter
+QUEUES = {"batch": BATCH_QUEUE, "delivery": DELIVERY_QUEUE, "interactive": INTERACTIVE_QUEUE}
 RETRYABLE = (LLMUnavailable, ConnectionError, TimeoutError)
 # A lesson can take ~10 minutes of research and writing; a message is re-delivered only after this.
 JOB_IDLE_TIMEOUT_MS = 30 * 60 * 1000
@@ -31,7 +37,7 @@ def make_broker(settings: Settings) -> AsyncBroker:
         return InMemoryBroker().with_middlewares(JobMiddleware(RETRYABLE))
     broker = RedisStreamBroker(
         url=url,
-        queue_name=QUEUE,
+        queue_name=QUEUES[settings.job_queue],
         consumer_group_name="workers",
         idle_timeout=JOB_IDLE_TIMEOUT_MS,
         maxlen=100_000,  # trimmed: acknowledged history is never read again
@@ -58,7 +64,7 @@ async def _startup(state: TaskiqState) -> None:
     settings = get_settings()
     if not settings.redis_url.get_secret_value():
         return  # the in-memory broker: whoever runs jobs in-process sets `state.deps` itself (tests)
-    configure_logging(settings)
+    configure_logging(settings, exclusive=True)
     state.tracing = configure_tracing(settings)
     serve_metrics(settings.metrics_port)
     state.deps = await open_worker_deps(settings)

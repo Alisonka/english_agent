@@ -1,21 +1,27 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime
 from typing import Any, cast
 
 import pytest
+from langgraph.store.memory import InMemoryStore
 
 from english_agent.config import Settings
+from english_agent.diagnostician import readable_errors
 from english_agent.jobs.planner import mentor_due
 from english_agent.llm import AssistantTurn, ToolCall, Usage
 from english_agent.mentor import MentorOutcome, MentorRepos, run_mentor_session
 from english_agent.models.lesson import Lesson
+from english_agent.models.profile import Reflection
 from english_agent.models.storage import LearnerRecord
 from english_agent.pipeline import Runtime
+from english_agent.profile import save_reflection
 from english_agent.storage import (
     EvidenceRepo,
     KnowledgeRepo,
     LearnerRepo,
+    LessonRepo,
     MentorMemoryRepo,
     PlanRepo,
     SessionFactory,
@@ -53,12 +59,12 @@ async def setup(
     await practice.record_poll_answer("p0", "42", wrong_option(lesson, 0))
     learner = await LearnerRepo(sessions).get_or_create("42", "A2")
     runtime = Runtime(
-        Settings(_env_file=None, **{"mentor_mode": "live", **settings}),
+        Settings(_env_file=None, **{"mentor_mode": "live", "mentor_triggers": "always", **settings}),
         sql_stores(sessions, SCHEDULER),
         sender=cast(Any, None),  # a session never sends
     )
     repos = MentorRepos(
-        memory=MentorMemoryRepo(sessions),
+        memory=MentorMemoryRepo(InMemoryStore(), EvidenceRepo(sessions)),
         knowledge=KnowledgeRepo(sessions, SCHEDULER),
         evidence=EvidenceRepo(sessions),
         plans=PlanRepo(sessions),
@@ -125,31 +131,74 @@ async def test_a_refused_plan_comes_back_with_its_rule_and_is_fixed(sessions: Se
 async def test_without_new_evidence_no_model_is_called(sessions: SessionFactory, lesson: Lesson) -> None:
     runtime, repos, _ = await setup(sessions, lesson)
     quiet = await LearnerRepo(sessions).get_or_create("43", "A2")
+    await LessonRepo(sessions).record_sent(quiet.id, date(2026, 11, 3), lesson, [2], curriculum_version=1)
 
     assert await session(runtime, repos, quiet, ScriptedLLM([])) == "no_new_evidence"
     record = await runtime.stores.plans.get(quiet.id, DAY)
-    assert record is not None and record.state == "fallback" and record.plan is not None
-    assert record.plan.source == "fallback"
+    assert record is not None and record.state == "running" and record.plan is None  # the morning plans it
+
+
+async def test_a_missed_day_alone_starts_no_session(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, _ = await setup(sessions, lesson)
+    silent = await LearnerRepo(sessions).get_or_create("43", "A2")
+    await LessonRepo(sessions).record_sent(silent.id, date(2026, 11, 3), lesson, [2], curriculum_version=1)
+    await runtime.stores.evidence.record(
+        silent.id, "missed_day", source_ref="missed_day:1", topic_id=None, payload={"streak": 1}, at=NOW
+    )
+
+    assert await session(runtime, repos, silent, ScriptedLLM([])) == "no_new_evidence"
+
+
+async def test_an_ordinary_day_calls_no_model(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, learner = await setup(sessions, lesson, mentor_triggers="events")  # one wrong answer: no trigger
+
+    assert await session(runtime, repos, learner, ScriptedLLM([])) == "no_trigger"
+    record = await runtime.stores.plans.get(learner.id, DAY)
+    assert record is not None and record.state == "running" and record.plan is None
+
+
+async def test_no_session_before_the_days_lesson_went_out(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, _ = await setup(sessions, lesson)
+    late = await LearnerRepo(sessions).get_or_create("44", "A2")
+
+    assert await session(runtime, repos, late, ScriptedLLM([])) == "today_not_sent"
+    assert await runtime.stores.plans.get(late.id, DAY) is None
 
 
 async def test_running_out_of_steps_falls_back_and_keeps_the_trace(sessions: SessionFactory, lesson: Lesson) -> None:
     runtime, repos, learner = await setup(sessions, lesson, mentor_max_steps=3)
-    llm = ScriptedLLM([turn(("due_reviews", {}))] * 3)
+    llm = ScriptedLLM([turn(("learner_snapshot", {}))] * 3)
 
     assert await session(runtime, repos, learner, llm) == "fallback"
     record = await runtime.stores.plans.get(learner.id, DAY)
-    assert record is not None and record.state == "fallback" and record.trajectory is not None
-    assert len(record.trajectory) == 3
+    assert record is not None and record.state == "running" and record.plan is None
+    assert record.trajectory is not None and len(record.trajectory) == 3
 
 
 async def test_the_budget_stops_a_session_and_the_fallback_plans(sessions: SessionFactory, lesson: Lesson) -> None:
     runtime, repos, learner = await setup(sessions, lesson, mentor_max_calls=5, mentor_max_cost_usd=0.02)
-    llm = ScriptedLLM([turn(("due_reviews", {}), cost=0.015)] * 5)
+    llm = ScriptedLLM([turn(("learner_snapshot", {}), cost=0.015)] * 5)
 
     assert await session(runtime, repos, learner, llm) == "fallback"
     record = await runtime.stores.plans.get(learner.id, DAY)
     assert record is not None and record.trajectory is not None
     assert "BudgetExceeded" in record.trajectory[-1]["error"]
+
+
+async def test_a_model_that_hangs_is_cut_off_at_the_sessions_time_limit(
+    sessions: SessionFactory, lesson: Lesson
+) -> None:
+    class Hanging(ScriptedLLM):
+        async def chat(self, *args: Any, **kwargs: Any) -> AssistantTurn:
+            await asyncio.sleep(30)
+            raise AssertionError("not cut off")
+
+    runtime, repos, learner = await setup(sessions, lesson, mentor_timeout_seconds=1)
+
+    assert await session(runtime, repos, learner, Hanging([])) == "fallback"
+    record = await runtime.stores.plans.get(learner.id, DAY)
+    assert record is not None and record.trajectory is not None
+    assert record.trajectory[-1]["error"].startswith("TimeoutError")
 
 
 async def test_in_shadow_mode_the_fallback_runs_and_the_mentors_plan_is_kept(
@@ -161,8 +210,55 @@ async def test_in_shadow_mode_the_fallback_runs_and_the_mentors_plan_is_kept(
 
     assert await session(runtime, repos, learner, llm) == "shadow"
     record = await runtime.stores.plans.get(learner.id, DAY)
-    assert record is not None and record.plan is not None and record.plan.source == "fallback"
+    assert record is not None and record.state == "running" and record.plan is None  # the morning's policy runs
     assert record.trajectory is not None and record.trajectory[-1]["shadow_plan"]["day_type"] == "review_day"
+
+
+async def test_a_shadow_session_writes_nothing_but_its_trace(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, learner = await setup(sessions, lesson, mentor_mode="shadow")
+    [cited] = await evidence_ids(repos, learner)
+    brief = {"kind": "remedial", "topic_ids": ["there_is_are"], "error_type": "form", "focus_ru": "Is или are."}
+    note = {"decision": "Повторение.", "reason": "Ошибка.", "evidence_ids": [cited]}
+    opened = {"action": "open", "statement_ru": "Путает is и are.", "evidence_ids": [cited]}
+    llm = ScriptedLLM(
+        [
+            turn(("order_content", brief)),
+            turn(("journal_note", note)),
+            turn(("hypothesis", opened)),
+            turn(("commit_plan", review_day([cited]))),
+        ]
+    )
+
+    assert await session(runtime, repos, learner, llm) == "shadow"
+    assert await runtime.stores.orders.by_topic("remedial_there_is_are_form", "A2") is None
+    assert await repos.memory.entries(learner.id) == []
+    assert await repos.memory.open_hypotheses(learner.id) == []
+
+
+async def test_malformed_tool_arguments_go_back_to_the_model(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, learner = await setup(sessions, lesson)
+    [cited] = await evidence_ids(repos, learner)
+    bad = {"action": "open", "statement_ru": "Гипотеза.", "evidence_ids": ["not-a-number"]}
+    llm = ScriptedLLM([turn(("hypothesis", bad)), turn(("commit_plan", review_day([cited])))])
+
+    assert await session(runtime, repos, learner, llm) == "committed"
+    refusal = [m for m in llm.transcripts[1] if m["role"] == "tool"][-1]["content"]
+    assert "bad arguments for hypothesis" in refusal
+
+
+async def test_a_diagnosis_with_nothing_new_is_reused(sessions: SessionFactory, lesson: Lesson) -> None:
+    runtime, repos, learner = await setup(sessions, lesson)
+    [cited] = await evidence_ids(repos, learner)
+    inputs = await runtime.stores.profiles.inputs(learner.id, NOW, window_days=14)
+    newest = max(error.id for error in readable_errors(inputs))
+    known = Reflection(notes_ru="Путает is и are.", based_on_errors=1, until_error_id=newest, reflected_at=NOW)
+    await save_reflection(runtime.stores, learner.id, known, NOW)
+    # Two scripted turns: a Diagnostician run would need a third.
+    llm = ScriptedLLM([turn(("diagnose", {"question": "Почему?"})), turn(("commit_plan", review_day([cited])))])
+
+    assert await session(runtime, repos, learner, llm) == "committed"
+    answer = [m for m in llm.transcripts[1] if m["role"] == "tool"][-1]["content"]
+    assert '"reused": true' in answer and "Путает is и are." in answer
 
 
 async def test_a_day_is_planned_once_and_off_means_off(sessions: SessionFactory, lesson: Lesson) -> None:

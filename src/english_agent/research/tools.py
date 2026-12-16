@@ -31,6 +31,7 @@ def _normalize(text: str) -> str:
 
 
 MIN_KEYWORD_LENGTH = 3  # "a", "is", "to" match almost every slug and only add noise
+MAX_REDIRECTS = 5
 
 
 def rank_urls(urls: list[str], keywords: list[str], limit: int) -> list[SearchHit]:
@@ -51,7 +52,7 @@ def rank_urls(urls: list[str], keywords: list[str], limit: int) -> list[SearchHi
     return hits[:limit]
 
 
-class ResearchTools(Protocol):  # утиная типизация (duck typing)
+class ResearchTools(Protocol):
     async def search_site(self, site: Site, keywords: list[str], limit: int = 5) -> list[SearchHit]: ...
 
     async def fetch_page(self, url: str) -> PageContent: ...
@@ -71,15 +72,25 @@ class LiveResearchTools:
         self._index = index
         self._page_char_limit = page_char_limit
 
+    async def _get_article(self, url: str) -> httpx.Response:
+        """GET an allowed article; every redirect hop is checked against the allowlist before it is requested."""
+        current = url
+        for _ in range(MAX_REDIRECTS + 1):
+            site = site_for_url(current)
+            if site is None or not site.is_article(current):  # the allowlist: the agent reads these sites only
+                raise ValueError(f"URL is outside the allowed sites: {current}")
+            response = await self._http.get(current, follow_redirects=False)
+            if not response.has_redirect_location:
+                response.raise_for_status()
+                return response
+            current = str(response.url.join(response.headers["location"]))
+        raise ValueError(f"too many redirects: {url}")
+
     async def search_site(self, site: Site, keywords: list[str], limit: int = 5) -> list[SearchHit]:
         return rank_urls(await self._index.urls_for(site), keywords, limit)
 
     async def fetch_page(self, url: str) -> PageContent:
-        site = site_for_url(url)
-        if site is None or not site.is_article(url):  # allowlist - ограничиваем агента
-            raise ValueError(f"URL is outside the allowed sites: {url}")
-        response = await self._http.get(url, follow_redirects=True)
-        response.raise_for_status()
+        response = await self._get_article(url)
         # Parsing a 40k-char page takes tens of milliseconds: off the event loop, so other learners wait for nothing.
         text, title = await asyncio.to_thread(_extract, response.text, url)
         truncated = len(text) > self._page_char_limit

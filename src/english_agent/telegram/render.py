@@ -1,22 +1,17 @@
-"""Render a validated `Lesson` as Telegram HTML.
+"""Render what the learner is sent as Telegram HTML: the day's step, the cheat sheet, the practice.
 
 Telegram's HTML parse mode only needs `<`, `>` and `&` escaped, which is far more
 robust for LLM-written text than MarkdownV2 (a dozen reserved characters).
-
-The lesson is emitted as a list of self-contained, tag-balanced blocks. The rule
-sits in a multi-line `<blockquote expandable>`, so a message can never be cut
-inside it: `render_messages` packs whole blocks and only ever line-splits the
-line-safe blocks (in practice just the examples at the field bounds).
 """
 
 from __future__ import annotations
 
 import html
-import re
 
-from english_agent.models.lesson import TELEGRAM_MAX_MESSAGE_LENGTH, Example, Lesson
+from english_agent.models.lesson import TELEGRAM_MAX_MESSAGE_LENGTH, Example
 from english_agent.models.practice import QuizQuestion, TranslationGrade, TranslationTask
 from english_agent.models.profile import TopicWeakPoint
+from english_agent.models.progress import Progress
 from english_agent.models.topic import LessonStep, StepExample, TopicSummary
 
 PARAGRAPH = "\n\n"
@@ -57,95 +52,11 @@ def highlight(example: Example) -> str:
     return "".join(out)
 
 
-def _example_line(example: Example) -> str:
-    # Compact: construction and translation on one scannable line.
-    marker = "❓" if example.en.rstrip().endswith("?") else "✅"
-    return f"{marker} {highlight(example)} — <i>{_e(example.ru)}</i>"
-
-
-# A short leading label like "Формы." or "Вопрос." at the start of a rule paragraph.
-_RULE_LABEL = re.compile(r"^(\S[^.\n]{0,24})\.(\s+)(\S)")
-
-
-def _rule_paragraph(paragraph: str) -> str:
-    """Escape a rule paragraph, bolding a short leading `Label.` if present."""
-    paragraph = paragraph.strip()
-    match = _RULE_LABEL.match(paragraph)
-    if not match:
-        return _e(paragraph)
-    label, gap = match.group(1), match.group(2)
-    rest = paragraph[match.start(3) :]
-    return f"<b>{_e(label)}.</b>{gap}{_e(rest)}"
-
-
-def _rule_body(rule_ru: str) -> str:
-    """The rule's paragraphs, with air between them and bold mini-labels, for the quote."""
-    paragraphs = [p for p in re.split(r"\n{2,}", rule_ru.strip()) if p.strip()]
-    return PARAGRAPH.join(_rule_paragraph(p) for p in paragraphs)
-
-
-def render_blocks(lesson: Lesson) -> list[str]:
-    """The lesson as self-contained, tag-balanced HTML blocks, in reading order."""
-    header = f"🇬🇧 <b>{_e(lesson.title_en)}</b>\n<i>{_e(lesson.title_ru)} · {lesson.cefr}</i>"
-    form = f"📐 <code>{_e(lesson.form)}</code>"
-    key_idea = f"💡 <b>Суть:</b> {_e(lesson.key_idea_ru)}"
-    # The detailed theory lives in an expandable quote: compact when collapsed, airy when open.
-    rule = f"📖 <b>Как это работает</b>\n<blockquote expandable>{_rule_body(lesson.rule_ru)}</blockquote>"
-    examples = "📝 <b>Примеры</b>\n" + "\n".join(_example_line(example) for example in lesson.examples)
-    nuances = "⚡️ <b>Запомни</b>\n" + "\n".join(f"🔸 {_e(item)}" for item in lesson.nuances_ru)
-    mistake = (
-        f"🚫 <b>Ошибка</b>\n❌ <s>{_e(lesson.incorrect)}</s> → ✅ {_e(lesson.correct)}\n<i>{_e(lesson.mistake_ru)}</i>"
-    )
-    sources = "🔗 <b>Источники</b>\n" + "\n".join(
-        f'• <a href="{html.escape(str(source.url), quote=True)}">{_e(source.title)}</a>' for source in lesson.sources
-    )
-    return [header, form, key_idea, rule, examples, nuances, mistake, sources]
-
-
-def render_lesson(lesson: Lesson) -> str:
-    return PARAGRAPH.join(render_blocks(lesson))
-
-
-def render_messages(lesson: Lesson, limit: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> list[str]:
-    """Pack whole lesson blocks into messages of at most `limit` characters.
-
-    Blocks are kept intact so the multi-line `<blockquote>` around the rule is
-    never cut mid-tag. A block that alone exceeds `limit` — only ever the examples
-    block at the field bounds — is split on paragraph / line boundaries, where
-    every line is tag-balanced. The rule block is guaranteed to fit, so it is
-    never line-split; we fail loudly rather than risk an unclosed quote.
-    """
-    if limit < 1:
-        raise ValueError("limit must be positive")
-    messages: list[str] = []
-    current = ""
-    for block in render_blocks(lesson):
-        candidate = block if not current else f"{current}{PARAGRAPH}{block}"
-        if len(candidate) <= limit:
-            current = candidate
-            continue
-        if current:
-            messages.append(current)
-            current = ""
-        if len(block) <= limit:
-            current = block
-            continue
-        if "<blockquote" in block:
-            raise ValueError("rule block exceeds the message limit and cannot be split without breaking the quote")
-        pieces = _split(block, limit, _SPLIT_SEPARATORS)
-        messages.extend(pieces[:-1])
-        current = pieces[-1]
-    if current:
-        messages.append(current)
-    return messages
-
-
 def split_message(text: str, limit: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> list[str]:
     """Split `text` into chunks of at most `limit` characters.
 
     Breaks on paragraph boundaries first, then on single newlines. A single line
-    longer than `limit` is cut hard as a last resort; with the `Lesson` field
-    bounds that cannot happen for rendered lessons.
+    longer than `limit` is cut hard as a last resort.
     """
     if limit < 1:
         raise ValueError("limit must be positive")
@@ -183,24 +94,79 @@ def _split(text: str, limit: int, separators: tuple[str, ...]) -> list[str]:
     return chunks
 
 
-# --- practice sent after the lesson ------------------------------------------------
+# --- practice sent after the step --------------------------------------------------
 
 _VERDICT_MARKS = {"correct": "✅", "fixed": "✏️", "missing": "➖"}
 
 
-def render_quiz_intro(title_en: str, count: int) -> str:
-    return f"🧠 <b>Проверь себя:</b> {_e(title_en)} · {count} вопроса"
+def plural_ru(count: int, one: str, few: str, many: str) -> str:
+    """The Russian noun form for a number: 1 вопрос, 3 вопроса, 5 вопросов (11-14 take the last)."""
+    if count % 10 == 1 and count % 100 != 11:
+        return one
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return few
+    return many
 
 
-def render_quiz_summary(results: list[tuple[QuizQuestion, bool]]) -> str:
+def render_quiz_intro(title: str, count: int) -> str:
+    return f"🧠 <b>Проверь себя:</b> {_e(title)} · {count} {plural_ru(count, 'вопрос', 'вопроса', 'вопросов')}"
+
+
+def render_quiz_summary(results: list[tuple[QuizQuestion, bool]], *, translation_follows: bool = True) -> str:
+    """The quiz's result; only a step day promises the evening translation task."""
     correct = sum(ok for _, ok in results)
     lines = [f"<b>Итог: {correct}/{len(results)}</b> {'🎉' if correct == len(results) else '✅'}"]
     for question, ok in results:
         if not ok:
             answer = question.options[question.correct_option]
             lines.append(f"❌ {_e(question.question)}\n→ <b>{_e(answer)}</b>")
-    lines.append("Вечером будет перевод на эту тему.")
+    if translation_follows:
+        lines.append("Вечером будет перевод на эту тему.")
     return PARAGRAPH.join(lines)
+
+
+NO_PROGRESS_YET = "Пока нечего показать: прогресс появится после первого урока и квиза."
+_BAR_CELLS = 10
+
+
+def _percent(share: float) -> str:
+    return f"{round(share * 100)}%"
+
+
+def render_progress(progress: Progress, *, weekly: bool = False) -> str:
+    """Where the learner stands: the answer to /progress, or (`weekly`) the Sunday digest."""
+    if progress.empty:
+        return NO_PROGRESS_YET
+    title = "📅 <b>Итоги недели</b>" if weekly else "📊 <b>Твой прогресс</b>"
+    done, total = progress.topics_done, progress.topics_total
+    filled = min(_BAR_CELLS, max(1 if done else 0, round(_BAR_CELLS * done / total))) if total else 0
+    bar = "▰" * filled + "▱" * (_BAR_CELLS - filled)
+    lines = [f"Курс: {bar} {done} из {total} {plural_ru(total, 'темы', 'тем', 'тем')}"]
+    if progress.current:
+        lines.append(f"Сейчас: {_e(progress.current)}")
+    if progress.topics_known:
+        known = progress.topics_known
+        lines.append(f"Уверенно знаешь: {known} {plural_ru(known, 'тему', 'темы', 'тем')}")
+    if progress.streak:
+        days = plural_ru(progress.streak, "день", "дня", "дней")
+        lines.append(f"🔥 Серия: {progress.streak} {days} подряд")
+    week, before = progress.week, progress.week_before
+    if week.accuracy is None:
+        lines.append("За 7 дней ответов не было.")
+    else:
+        answers = plural_ru(week.answers, "ответ", "ответа", "ответов")
+        earlier = f" (неделей раньше — {_percent(before.accuracy)})" if before.accuracy is not None else ""
+        lines.append(f"За 7 дней: {week.answers} {answers}, верных {_percent(week.accuracy)}{earlier}")
+    if progress.cards:
+        items = plural_ru(progress.cards, "элемент", "элемента", "элементов")
+        due = f", из них пора повторить: {progress.due}" if progress.due else ""
+        lines.append(f"На повторении: {progress.cards} {items}{due}")
+    parts = [f"{title} · уровень {progress.cefr}", "\n".join(lines)]
+    if progress.focus:
+        parts.append("Над чем работаем:\n" + "\n".join(f"• {_e(point)}" for point in progress.focus))
+    if weekly:
+        parts.append("Прогресс в любой момент: /progress")
+    return PARAGRAPH.join(parts)
 
 
 def render_translation_task(title_en: str, tasks: list[TranslationTask]) -> str:
@@ -236,22 +202,18 @@ def progress_bar(index: int, total: int) -> str:
     return "▰" * index + "▱" * (total - index)
 
 
-def count_lines(text: str) -> int:
-    """Non-empty lines of a rendered message; used to keep a step scannable."""
-    return sum(1 for line in text.splitlines() if line.strip())
-
-
 def _step_example_line(example: StepExample) -> str:
     # The English shows the construction in bold; the Russian hides behind a spoiler for self-check.
     return f"✅ {highlight(example)} — <tg-spoiler>{_e(example.ru)}</tg-spoiler>"
 
 
-def render_step(step: LessonStep) -> str:
-    """One step as a short, scannable Telegram HTML message."""
+def render_step(step: LessonStep, reason_ru: str = "") -> str:
+    """One step as a short, scannable Telegram HTML message; `reason_ru` (why this today) opens it."""
     message = step.message
     header = f"📘 <b>{_e(step.title_en)}</b> · шаг {step.index} из {step.total} {progress_bar(step.index, step.total)}"
     subtitle = f"<i>{_e(step.title_ru)}</i>" + (" · ещё раз, по-другому" if step.variant == "alt" else "")
-    lines = [header, subtitle, "", f"❓ {_e(message.hook_ru)}", f"💡 <b>{_e(message.key_idea_ru)}</b>"]
+    lines = [f"🧭 <i>{_e(reason_ru)}</i>", ""] if reason_ru else []
+    lines += [header, subtitle, "", f"❓ {_e(message.hook_ru)}", f"💡 <b>{_e(message.key_idea_ru)}</b>"]
     if message.form:
         lines.append(f"📐 <code>{_e(message.form)}</code>")
     lines.append("")
