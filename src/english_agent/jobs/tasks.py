@@ -72,6 +72,18 @@ async def _job(
         await deps.dedup.release(key)
 
 
+@asynccontextmanager
+async def _erased_if_forgotten(deps: WorkerDeps, learner_id: int) -> AsyncIterator[None]:
+    """For a job that saves a learner's words in LangGraph's tables, where no foreign key refuses a learner who
+    is gone: when they confirmed /forget while it ran, what it saved after that is erased as it ends."""
+    try:
+        yield
+    finally:
+        graphs = deps.runtime.graphs
+        if graphs is not None and await deps.runtime.stores.learners.get_by_id(learner_id) is None:
+            await graphs.erase_learner(learner_id)
+
+
 @broker.task(task_name="schedule_tick", queue_name=INTERACTIVE_QUEUE, schedule=[{"cron": "* * * * *"}])
 async def schedule_tick(deps: WorkerDeps = TaskiqDepends(worker_deps)) -> None:
     """Every minute: enqueue what is due. Enqueueing is de-duplicated, so overlapping ticks are harmless."""
@@ -123,7 +135,10 @@ async def deliver_lesson(learner_id: int, day: str, deps: WorkerDeps = TaskiqDep
 async def plan_day(learner_id: int, day: str, deps: WorkerDeps = TaskiqDepends(worker_deps)) -> str:
     """The Mentor's session for one learner's `day` (or the fallback plan when it cannot plan)."""
     plan_for = date.fromisoformat(day)
-    async with _job(deps, mentor_key(learner_id, plan_for), learner_id=learner_id, day=plan_for):
+    async with (
+        _job(deps, mentor_key(learner_id, plan_for), learner_id=learner_id, day=plan_for),
+        _erased_if_forgotten(deps, learner_id),
+    ):
         runtime = deps.runtime
         learner = await runtime.stores.learners.get_by_id(learner_id)
         if learner is None or not learner.receives_lessons or deps.mentor is None:
@@ -211,7 +226,8 @@ async def answer_tutor_question(learner_id: int, text: str, deps: WorkerDeps = T
     if tutor is not None:
         mark_learner(learner_id)
         with bind(learner_id=learner_id):
-            await tutor(learner_id, text)
+            async with _erased_if_forgotten(deps, learner_id):
+                await tutor(learner_id, text)
 
 
 @broker.task(task_name="continue_exam", queue_name=INTERACTIVE_QUEUE)

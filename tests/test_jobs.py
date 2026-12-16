@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -20,7 +21,8 @@ from english_agent.models.lesson import Lesson
 from english_agent.models.practice import TranslationGrade
 from english_agent.pipeline import Runtime
 from english_agent.storage import Stores
-from fakes import FakeLearners, FakeLessons, fake_practice, fake_stores
+from english_agent.storage.graphs import GraphStorage, mentor_namespace
+from fakes import FakeLearners, FakeLessons, fake_graphs, fake_practice, fake_stores
 from telegram_fake import FakeTelegram, fake_sender
 
 DAY = date(2026, 11, 6)
@@ -249,3 +251,27 @@ async def test_plan_enqueues_the_mentor_in_the_evening_window_when_it_is_on() ->
     assert (await plan_tick(mentor, at(21, 5))).mentor == [(learner.id, DAY + timedelta(days=1))]
     assert (await plan_tick(mentor, at(21, 15))).mentor == []  # the window is over: the morning's fallback plans
     assert (await plan_tick(runtime(stores), at(21, 5))).mentor == []  # MENTOR_MODE=off
+
+
+@pytest.mark.parametrize("forgotten", [True, False])
+async def test_what_a_job_saves_after_its_learner_used_forget_is_erased(
+    monkeypatch: pytest.MonkeyPatch, forgotten: bool
+) -> None:
+    stores, learners, _ = fake_stores()
+    learner = learners.started("42", DAY)
+    worker = deps(stores)
+    graphs = fake_graphs()
+    worker.runtime = replace(worker.runtime, graphs=graphs)
+
+    def slow_tutor(settings: Any, stores: Any, sender: Any, client: Any, graphs: GraphStorage) -> Any:
+        async def tutor(learner_id: int, text: str) -> None:
+            if forgotten:
+                await learners.erase("42")  # confirmed while the model was still writing
+            await graphs.store.aput(mentor_namespace(learner_id, "journal"), "0000000001", {"words": text})
+
+        return tutor
+
+    monkeypatch.setattr(tasks, "make_tutor", slow_tutor)
+    await tasks.answer_tutor_question.original_func(learner.id, "Почему there are?", deps=worker)
+
+    assert len(await graphs.store.asearch(mentor_namespace(learner.id))) == (0 if forgotten else 1)
