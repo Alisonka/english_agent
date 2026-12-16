@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection
@@ -31,6 +32,11 @@ class GraphStorage:
     """What the process's graphs save to; tests build it over LangGraph's in-memory classes."""
 
     saver: BaseCheckpointSaver[Any]
+
+
+def learner_thread(name: str, learner_id: int) -> RunnableConfig:
+    """The config of a thread that belongs to one learner: tagged with them, so it can be found and erased."""
+    return {"configurable": {"thread_id": name}, "metadata": {"learner_id": learner_id}}
 
 
 def _pool(settings: Settings) -> AsyncConnectionPool[AsyncConnection[DictRow]]:

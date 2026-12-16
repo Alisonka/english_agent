@@ -224,7 +224,7 @@ async def continue_exam_job(exam_id: int, deps: WorkerDeps = TaskiqDepends(worke
             if settings.examiner_model
             else None
         )
-        return await continue_exam(runtime.stores, runtime.sender, exam_id, writer)
+        return await continue_exam(runtime.stores, runtime.sender, exam_id, writer, graphs=runtime.graphs)
 
 
 @broker.task(task_name="refresh_profile", queue_name=BATCH_QUEUE, retry_on_error=True)
