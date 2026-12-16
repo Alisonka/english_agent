@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 
 import english_agent.session_runner as runner
 from conftest import topic_content_payload
@@ -10,7 +12,7 @@ from english_agent.llm import AssistantTurn, LLMBudgetExceeded, ToolCall, Usage
 from english_agent.llm.agent_loop import BudgetExceeded
 from english_agent.models.curriculum import CurriculumTopic
 from english_agent.models.review import ReviewIssue, StepReview, SummaryReview
-from english_agent.models.run import StageReport
+from english_agent.models.run import RunReport, StageReport
 from english_agent.models.topic import LessonStep, StepVariant, TopicContent, TopicPlan, TopicSummary
 from english_agent.research.models import NOT_FOUND_MESSAGE, ResearchResult
 from fakes import ScriptedLLM
@@ -206,6 +208,106 @@ async def test_a_run_that_failed_on_its_own_merits_is_an_attempt(stages: Stages)
     stages.step_reviews[(1, "main")] = [REVISE, REVISE]
     rejected = await run()
     assert rejected.content is None and not rejected.never_started
+
+
+# --- resuming -------------------------------------------------------------------------
+
+
+async def attempt(saver: InMemorySaver, earlier: RunReport | None = None) -> runner.TopicSession:
+    thread = runner.RunThread(saver, content_id=7, earlier=earlier)
+    return await runner.run_topic_session(TOPIC, make_settings(), client=object(), thread=thread)  # type: ignore[arg-type]
+
+
+async def test_the_next_attempt_goes_on_from_the_step_that_failed(stages: Stages) -> None:
+    stages.step_reviews[(2, "main")] = [REVISE, REVISE]
+    saver = InMemorySaver()
+    failed = await attempt(saver)
+    assert failed.content is None and not failed.report.resumed and not failed.start_over
+
+    stages.calls.clear()
+    resumed = await attempt(saver, failed.report.model_copy(update={"calls": 5, "cost_usd": 0.25}))
+
+    assert resumed.content is not None and resumed.report.resumed
+    assert (resumed.report.calls, resumed.report.cost_usd) == (5, 0.25)  # the stubs call no model: the first attempt's
+    assert stages.calls[:2] == ["step:2:main", "review:2:main"]  # no research, no plan, no step 1 again
+    assert [stage.name for stage in resumed.report.stages] == [
+        "research",
+        "plan",
+        "step 1",
+        "step 2",
+        "step 1 alt",
+        "step 2 alt",
+        "summary",
+    ]
+    assert resumed.report.summary().startswith("ready (resumed): ")
+
+
+async def test_only_the_parallel_stage_that_failed_is_written_again(
+    stages: Stages, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stages.step_reviews[(2, "alt")] = [REVISE, REVISE]
+    review_step = runner.review_step
+
+    async def rejected_last(llm: Any, step: LessonStep, *args: Any, **kwargs: Any) -> StepReview:
+        if (step.index, step.variant) == (2, "alt"):
+            await asyncio.sleep(0.05)  # the other parallel stages are done by then
+        return await review_step(llm, step, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "review_step", rejected_last)
+    saver = InMemorySaver()
+    failed = await attempt(saver)
+    assert failed.report.error is not None and failed.report.error.startswith("ReviewRejected: step 2 alt")
+
+    stages.calls.clear()
+    resumed = await attempt(saver, failed.report)
+
+    assert resumed.content is not None
+    assert stages.calls == ["step:2:alt", "review:2:alt"]
+
+
+async def test_progress_rejected_twice_is_not_tried_a_third_time(stages: Stages) -> None:
+    stages.step_reviews[(1, "main")] = [REVISE] * 4
+    saver = InMemorySaver()
+    first = await attempt(saver)
+    second = await attempt(saver, first.report)
+    assert (first.start_over, second.start_over) == (False, True)
+
+
+async def test_an_outage_keeps_the_progress_however_often_it_happens(
+    stages: Stages, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def absent(*args: Any, **kwargs: Any) -> LessonStep:
+        raise LLMBudgetExceeded("$10.00 spent today")
+
+    monkeypatch.setattr(runner, "write_step", absent)
+    saver = InMemorySaver()
+    first = await attempt(saver)
+    second = await attempt(saver, first.report)
+    assert second.report.resumed and not second.start_over
+    assert second.never_started  # the resumed attempt made no call: it is not one of the topic's attempts
+
+
+async def test_content_that_was_written_but_not_stored_is_not_written_again(stages: Stages) -> None:
+    saver = InMemorySaver()
+    written = await attempt(saver)
+    stages.calls.clear()
+    assert (await attempt(saver)).content == written.content
+    assert stages.calls == []
+
+
+async def test_progress_saved_in_an_older_shape_is_not_continued(
+    stages: Stages, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stages.step_reviews[(2, "main")] = [REVISE, REVISE]
+    saver = InMemorySaver()
+    failed = await attempt(saver)
+    stages.calls.clear()
+
+    monkeypatch.setitem(runner.SCHEMA_VERSIONS, "content_run_state", 99)
+    fresh = await attempt(saver, failed.report)
+
+    assert fresh.content is not None and not fresh.report.resumed
+    assert stages.calls[:2] == ["research", "plan"]
 
 
 def priced(cost: float) -> AssistantTurn:

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from aiogram.methods import SendMessage, SendPoll
+from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy.exc import SQLAlchemyError
 
 from conftest import topic_content_payload
@@ -25,9 +26,10 @@ from english_agent.models.plan import DayPlan, FallbackBranch, StepChoice
 from english_agent.models.run import RunReport
 from english_agent.models.storage import ItemDraft, LearnerRecord
 from english_agent.models.topic import TopicContent
-from english_agent.session_runner import TopicSession
+from english_agent.session_runner import RunThread, TopicSession
 from english_agent.srs import GOOD
 from english_agent.storage import Stores, open_stores
+from english_agent.storage.graphs import GraphStorage
 from english_agent.telegram import Sender, make_bot
 from fakes import (
     FakeEvidence,
@@ -796,6 +798,39 @@ async def test_a_day_without_the_model_does_not_cost_a_topic_its_attempts(
 
     tomorrow = lessons.rows[(learner.id, START + timedelta(days=1))]
     assert (tomorrow.status, tomorrow.topic_id) == ("sent", first)  # the same topic, not the one after it
+
+
+async def test_the_next_attempt_gets_the_last_ones_progress_until_the_content_is_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stores, _, _ = fake_stores()
+    runtime = pipeline.Runtime(
+        tick_settings(), stores, fake_sender(FakeTelegram()), graphs=GraphStorage(InMemorySaver())
+    )
+    topic = load_curriculum().topics[0]
+    outcomes = iter([session(None, error="LLMUnavailable: HTTP 529"), session(topic_content(topic.id))])
+    threads: list[RunThread] = []
+    forgotten: list[str] = []
+
+    async def fake_generate(topic: Any, settings: Any, *, thread: RunThread, **kwargs: Any) -> TopicSession:
+        threads.append(thread)
+        return next(outcomes)
+
+    async def forget(self: RunThread) -> None:
+        forgotten.append(self.id)
+
+    monkeypatch.setattr(pipeline, "run_topic_session", fake_generate)
+    monkeypatch.setattr(RunThread, "forget", forget)
+
+    failed = await pipeline.ensure_content(runtime, topic, "A2", 1, now=msk(9, 0))
+    assert failed is not None and failed.status == "failed"
+    assert forgotten == []  # kept: the next attempt goes on from it
+
+    ready = await pipeline.ensure_content(runtime, topic, "A2", 1, now=msk(10, 0))
+    assert ready is not None and ready.status == "ready"
+    first, second = threads
+    assert first.id == second.id and first.earlier is None and second.earlier == failed.run
+    assert forgotten == [second.id]
 
 
 # --- interrupted deliveries ----------------------------------------------------------
