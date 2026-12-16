@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime
 from typing import Any, cast
 
@@ -181,6 +182,22 @@ async def test_the_budget_stops_a_session_and_the_fallback_plans(sessions: Sessi
     record = await runtime.stores.plans.get(learner.id, DAY)
     assert record is not None and record.trajectory is not None
     assert "BudgetExceeded" in record.trajectory[-1]["error"]
+
+
+async def test_a_model_that_hangs_is_cut_off_at_the_sessions_time_limit(
+    sessions: SessionFactory, lesson: Lesson
+) -> None:
+    class Hanging(ScriptedLLM):
+        async def chat(self, *args: Any, **kwargs: Any) -> AssistantTurn:
+            await asyncio.sleep(30)
+            raise AssertionError("not cut off")
+
+    runtime, repos, learner = await setup(sessions, lesson, mentor_timeout_seconds=1)
+
+    assert await session(runtime, repos, learner, Hanging([])) == "fallback"
+    record = await runtime.stores.plans.get(learner.id, DAY)
+    assert record is not None and record.trajectory is not None
+    assert record.trajectory[-1]["error"].startswith("TimeoutError")
 
 
 async def test_in_shadow_mode_the_fallback_runs_and_the_mentors_plan_is_kept(

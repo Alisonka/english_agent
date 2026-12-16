@@ -15,6 +15,12 @@ metric. In shadow mode the Mentor's plan is kept in the session trace and the mo
 its write tools validate their input and answer `simulated`, so a shadow session changes nothing else.
 A session starts only after the learner's lesson of the day before `day` went out, since a plan
 made earlier would be built on a course position that is about to change.
+
+The evening is a LangGraph graph; `plan_day` is the agent, itself the shared tool-loop graph, and
+its subagents are graphs its tools run:
+
+    read_evidence -> find_reasons -> fold_dossier -> plan_day -> commit
+         (any of them may end the evening without a plan)     -> close
 """
 
 from __future__ import annotations
@@ -22,11 +28,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.runtime import Runtime as GraphRuntime
 from opentelemetry.trace import Span
 from pydantic import ValidationError
 
@@ -111,18 +121,6 @@ async def run_mentor_session(
         return "already_planned"
     with get_tracer().start_as_current_span("mentor.session") as span:
         span.set_attribute("mentor.trigger", trigger)
-        yesterday = await runtime.stores.plans.get(learner.id, day - timedelta(days=1))
-        since = yesterday.committed_at if yesterday is not None and yesterday.committed_at else now - QUIET_SINCE
-        fresh = await repos.evidence.since(learner.id, since)
-        if all(row.kind == "missed_day" for row in fresh):  # nothing the learner did: no day to plan around
-            return await _finish(repos, learner.id, day, None, "no_new_evidence")
-        if settings.mentor_triggers == "events":
-            reasons = await _reasons(runtime, repos, learner, fresh, day, now)
-            if not reasons:
-                return await _finish(repos, learner.id, day, None, "no_trigger")
-            trigger = f"{trigger} ({', '.join(reasons)})"
-            span.set_attribute("mentor.reasons", reasons)
-
         budget = Budget(
             settings.mentor_max_calls,
             settings.mentor_max_cost_usd,
@@ -130,29 +128,32 @@ async def run_mentor_session(
             timeout_s=settings.mentor_timeout_seconds,
             subject="the session",
         )
-        session = _Session(runtime, repos, learner, day, now, budget, max(e.id for e in fresh), trigger)
-        plan: DayPlan | None = None
-        try:
-            async with asyncio.timeout(settings.mentor_timeout_seconds):
-                await session.maybe_fold_dossier(MeteredLLM(llm, budget))
-                if composer_llms is not None:
-                    session.composer = (MeteredLLM(composer_llms[0], budget), MeteredLLM(composer_llms[1], budget))
-                plan = await session.run(MeteredLLM(llm, budget), MeteredLLM(diagnostician_llm or llm, budget))
-        except (LLMError, LLMWriteError, TimeoutError) as error:
-            log.warning("mentor session for learner %s failed: %s: %s", learner.id, type(error).__name__, error)
-            session.trajectory.append({"error": f"{type(error).__name__}: {error}"[:MAX_RESULT_CHARS]})
-        MENTOR_STEPS.observe(session.steps)
-        MENTOR_COST.observe(budget.cost_usd)
-        span.set_attribute("mentor.steps", session.steps)
-        span.set_attribute("mentor.cost_usd", budget.cost_usd)
-        if plan is None:
-            return await _finish(repos, learner.id, day, session.trajectory, "fallback")
-        if settings.mentor_mode == "shadow":
-            shadow = [*session.trajectory, {"shadow_plan": plan.model_dump(mode="json")}]
-            return await _finish(repos, learner.id, day, shadow, "shadow")
-        await runtime.stores.plans.commit(plan, trajectory=session.trajectory, now=now)
-        MENTOR_SESSIONS.labels("committed").inc()
-        return "committed"
+        evening = _Evening(
+            runtime,
+            repos,
+            learner,
+            day,
+            now,
+            trigger,
+            budget,
+            deadline=asyncio.get_running_loop().time() + settings.mentor_timeout_seconds,
+            llm=MeteredLLM(llm, budget),
+            diagnostician=MeteredLLM(diagnostician_llm or llm, budget),
+            composer=None
+            if composer_llms is None
+            else (MeteredLLM(composer_llms[0], budget), MeteredLLM(composer_llms[1], budget)),
+        )
+        final = await _EVENING.ainvoke({}, context=evening)
+        if final.get("reasons"):
+            span.set_attribute("mentor.reasons", final["reasons"])
+        session: _Session | None = final.get("session")
+        if session is not None:
+            MENTOR_STEPS.observe(session.steps)
+            MENTOR_COST.observe(budget.cost_usd)
+            span.set_attribute("mentor.steps", session.steps)
+            span.set_attribute("mentor.cost_usd", budget.cost_usd)
+        outcome: MentorOutcome = final["outcome"]
+        return outcome
 
 
 async def _reasons(
@@ -180,18 +181,135 @@ async def _reasons(
     )
 
 
-async def _finish(
-    repos: MentorRepos,
-    learner_id: int,
-    day: date,
-    trajectory: list[dict[str, Any]] | None,
-    outcome: MentorOutcome,
-) -> MentorOutcome:
-    """End a session without a plan: its trace is kept, and the morning's policy plans the day."""
-    if trajectory is not None:
-        await repos.plans.record_trajectory(learner_id, day, trajectory)
-    MENTOR_SESSIONS.labels(outcome).inc()
-    return outcome
+# -- the evening as a graph ----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Evening:
+    """What one session works with: the graph's context."""
+
+    runtime: Runtime
+    repos: MentorRepos
+    learner: LearnerRecord
+    day: date
+    now: datetime
+    trigger: str
+    budget: Budget
+    deadline: float  # event loop time: a model call still running then is cut off
+    llm: ChatLLM
+    diagnostician: ChatLLM
+    composer: tuple[ChatLLM, ChatLLM] | None
+
+
+class _EveningState(TypedDict, total=False):
+    fresh: list[EvidenceRecord]  # what the learner did since yesterday's plan
+    reasons: list[str]  # why the day needs judgement
+    session: _Session  # only once a model is worth calling
+    plan: DayPlan
+    outcome: MentorOutcome  # set by the node that decides how the evening ends
+
+
+async def _read_evidence(state: _EveningState, runtime: GraphRuntime[_Evening]) -> dict[str, Any]:
+    evening, learner_id = runtime.context, runtime.context.learner.id
+    yesterday = await evening.runtime.stores.plans.get(learner_id, evening.day - timedelta(days=1))
+    since = yesterday.committed_at if yesterday is not None and yesterday.committed_at else evening.now - QUIET_SINCE
+    fresh = await evening.repos.evidence.since(learner_id, since)
+    if all(row.kind == "missed_day" for row in fresh):  # nothing the learner did: no day to plan around
+        return {"outcome": "no_new_evidence"}
+    return {"fresh": fresh}
+
+
+async def _find_reasons(state: _EveningState, runtime: GraphRuntime[_Evening]) -> dict[str, Any]:
+    evening, fresh, trigger = runtime.context, state["fresh"], runtime.context.trigger
+    reasons: list[str] = []
+    if evening.runtime.settings.mentor_triggers == "events":
+        reasons = await _reasons(evening.runtime, evening.repos, evening.learner, fresh, evening.day, evening.now)
+        if not reasons:
+            return {"outcome": "no_trigger"}
+        trigger = f"{trigger} ({', '.join(reasons)})"
+    session = _Session(
+        evening.runtime,
+        evening.repos,
+        evening.learner,
+        evening.day,
+        evening.now,
+        evening.budget,
+        max(row.id for row in fresh),
+        trigger,
+    )
+    session.composer = evening.composer
+    return {"reasons": reasons, "session": session}
+
+
+async def _fold_dossier(state: _EveningState, runtime: GraphRuntime[_Evening]) -> dict[str, Any]:
+    try:
+        async with asyncio.timeout_at(runtime.context.deadline):
+            await state["session"].maybe_fold_dossier(runtime.context.llm)
+    except TimeoutError as error:
+        state["session"].record_failure(error)
+        return {"outcome": "fallback"}
+    return {}
+
+
+async def _plan_day(state: _EveningState, runtime: GraphRuntime[_Evening]) -> dict[str, Any]:
+    """The agent: the tool loop with the Mentor's tools, until it commits a plan the policy layer accepts."""
+    evening, session = runtime.context, state["session"]
+    plan: DayPlan | None = None
+    try:
+        async with asyncio.timeout_at(evening.deadline):
+            plan = await session.run(evening.llm, evening.diagnostician)
+    except (LLMError, LLMWriteError, TimeoutError) as error:
+        session.record_failure(error)
+    if plan is None:
+        return {"outcome": "fallback"}
+    if session.shadow:
+        session.trajectory.append({"shadow_plan": plan.model_dump(mode="json")})
+        return {"outcome": "shadow"}
+    return {"plan": plan, "outcome": "committed"}
+
+
+async def _commit(state: _EveningState, runtime: GraphRuntime[_Evening]) -> dict[str, Any]:
+    evening = runtime.context
+    await evening.runtime.stores.plans.commit(state["plan"], trajectory=state["session"].trajectory, now=evening.now)
+    MENTOR_SESSIONS.labels("committed").inc()
+    return {}
+
+
+async def _close(state: _EveningState, runtime: GraphRuntime[_Evening]) -> dict[str, Any]:
+    """End without a plan: a session's trace is kept, and the morning's policy plans the day."""
+    evening, session = runtime.context, state.get("session")
+    if session is not None:
+        await evening.repos.plans.record_trajectory(evening.learner.id, evening.day, session.trajectory)
+    MENTOR_SESSIONS.labels(state["outcome"]).inc()
+    return {}
+
+
+def _unless_over(node: str) -> Callable[[_EveningState], str]:
+    """On to `node`, or to the end when the outcome is known already."""
+    return lambda state: "close" if "outcome" in state else node
+
+
+def _after_plan(state: _EveningState) -> Literal["commit", "close"]:
+    return "commit" if state["outcome"] == "committed" else "close"
+
+
+def _evening_graph() -> CompiledStateGraph[_EveningState, _Evening, _EveningState, _EveningState]:
+    graph = StateGraph(_EveningState, context_schema=_Evening)
+    graph.add_node("read_evidence", _read_evidence)
+    graph.add_node("find_reasons", _find_reasons)
+    graph.add_node("fold_dossier", _fold_dossier)
+    graph.add_node("plan_day", _plan_day)
+    graph.add_node("commit", _commit)
+    graph.add_node("close", _close)
+    graph.add_edge(START, "read_evidence")
+    graph.add_conditional_edges("read_evidence", _unless_over("find_reasons"), ["find_reasons", "close"])
+    graph.add_conditional_edges("find_reasons", _unless_over("fold_dossier"), ["fold_dossier", "close"])
+    graph.add_conditional_edges("fold_dossier", _unless_over("plan_day"), ["plan_day", "close"])
+    graph.add_conditional_edges("plan_day", _after_plan, ["commit", "close"])
+    graph.add_edge("commit", END)
+    graph.add_edge("close", END)
+    # Not checkpointed: a session lasts minutes, and one that dies leaves the day to the morning's policy.
+    return graph.compile(checkpointer=False, name="mentor_session")
 
 
 class _Session:
@@ -218,6 +336,11 @@ class _Session:
     @property
     def shadow(self) -> bool:
         return self.runtime.settings.mentor_mode == "shadow"
+
+    def record_failure(self, error: Exception) -> None:
+        """A failure that ends the session goes into its trace: the fallback plans the day."""
+        log.warning("mentor session for learner %s failed: %s: %s", self.learner.id, type(error).__name__, error)
+        self.trajectory.append({"error": f"{type(error).__name__}: {error}"[:MAX_RESULT_CHARS]})
 
     async def _require_evidence(self, evidence_ids: list[int]) -> None:
         """The citation check of the memory writes, for a shadow session that does not write."""
@@ -569,6 +692,9 @@ class _Session:
             await memory.save_dossier(await write_dossier(llm, learner.id, entries, previous, self.now))
         except (LLMError, LLMWriteError) as error:
             log.warning("dossier for learner %s not written: %s", learner.id, error)
+
+
+_EVENING = _evening_graph()
 
 
 def _with_owned_steps(plan: DayPlan, progress: dict[str, TopicProgress]) -> DayPlan:
