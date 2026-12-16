@@ -1,5 +1,6 @@
 """Storage maintenance commands.
 
+uv run python -m english_agent.storage setup-graphs  # LangGraph's tables; run before `alembic upgrade head`
 uv run python -m english_agent.storage set-schedule --chat 42 --lesson-time 08:30  # one learner's schedule
 """
 
@@ -16,6 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from english_agent.config import get_settings
 from english_agent.logs import configure_logging
 from english_agent.models.schedule import LearnerSchedule, parse_clock
+from english_agent.storage.graphs import setup_graph_storage
 from english_agent.storage.repositories import open_stores
 
 log = logging.getLogger(__name__)
@@ -72,6 +74,7 @@ async def _set_schedule(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Storage maintenance commands.")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("setup-graphs", help="create or upgrade LangGraph's tables; safe to run again")
     schedule = commands.add_parser(
         "set-schedule", help="set a learner's schedule; options left out take the values from the settings"
     )
@@ -84,8 +87,15 @@ def main(argv: list[str] | None = None) -> int:
         "--started-on", type=date.fromisoformat, help="course start YYYY-MM-DD, only if the learner has none"
     )
     args = parser.parse_args(argv)
-    configure_logging(get_settings())
+    settings = get_settings()
+    configure_logging(settings)
 
+    if args.command == "setup-graphs":
+        if not settings.database_url.get_secret_value():
+            log.error("DATABASE_URL must be set")
+            return 2
+        asyncio.run(setup_graph_storage(settings))
+        return 0
     if args.command == "set-schedule":
         return asyncio.run(_set_schedule(args))
     return 2

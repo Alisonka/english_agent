@@ -432,7 +432,8 @@ Everything runs on the server (`ssh vpn`) as one docker compose stack, see
 - `postgres` — PostgreSQL 17, data in the `pgdata` volume, published on `127.0.0.1:5432` only;
 - `redis` — Redis 7: the job queue (a Redis Stream), de-duplication keys, the Telegram
   rate budget shared by all processes and the sitemap cache. No state lives only here;
-- `migrate` — runs `alembic upgrade head` once, before the others start;
+- `migrate` — creates LangGraph's tables (`python -m english_agent.storage setup-graphs`) and runs
+  `alembic upgrade head`, once, before the others start;
 - `bot` — `python -m english_agent.bot`: answers commands, quiz answers and
   translations (aiogram 3, long polling, updates handled concurrently) and hands
   gradings to the queue;
@@ -700,7 +701,8 @@ What is known about the learner:
 Migrations are managed by [Alembic](migrations/):
 
 ```bash
-uv run alembic upgrade head                              # apply (DATABASE_URL from .env)
+uv run python -m english_agent.storage setup-graphs      # LangGraph's own tables, first (DATABASE_URL from .env)
+uv run alembic upgrade head                              # apply
 uv run alembic revision --autogenerate -m "add a table"  # then review the generated file
 ```
 

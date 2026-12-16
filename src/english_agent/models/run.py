@@ -30,6 +30,8 @@ class RunReport(BaseModel):
     cost_usd: float = Field(default=0.0, ge=0)
     seconds: float = Field(default=0.0, ge=0)
     critic_model: str | None = None  # None: the Critic was off for this run
+    # Went on from what an earlier attempt had written: calls, cost and time then cover both.
+    resumed: bool = False
     stages: list[StageReport] = Field(default_factory=list)
 
     @property
@@ -39,7 +41,8 @@ class RunReport(BaseModel):
     def summary(self) -> str:
         """One line for logs and alerts."""
         line = (
-            f"{self.outcome}: {self.calls} calls, ${self.cost_usd:.3f}, {self.seconds:.0f}s, {self.revisions} rewrites"
+            f"{self.outcome}{' (resumed)' if self.resumed else ''}: {self.calls} calls, ${self.cost_usd:.3f}, "
+            f"{self.seconds:.0f}s, {self.revisions} rewrites"
         )
         blocked = [f"{stage.name}: {', '.join(stage.blocking)}" for stage in self.stages if stage.blocking]
         if blocked:

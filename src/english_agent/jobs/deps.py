@@ -22,6 +22,7 @@ from english_agent.reflector import Reflector, make_reflector
 from english_agent.research.sitemaps import RedisSitemapCache
 from english_agent.srs import make_scheduler
 from english_agent.storage.db import make_engine, make_session_factory
+from english_agent.storage.graphs import open_graph_storage
 from english_agent.storage.repositories import EvidenceRepo, KnowledgeRepo, MentorMemoryRepo, PlanRepo, sql_stores
 from english_agent.telegram.sender import Sender, make_bot
 from english_agent.telegram.throttle import RedisRateLimiter
@@ -45,13 +46,14 @@ class WorkerDeps:
 
 
 async def open_worker_deps(settings: Settings) -> WorkerDeps:
-    """The database pool, Redis, the bot (with the shared rate budget) and the Claude client."""
+    """The database pools, Redis, the bot (with the shared rate budget) and the Claude client."""
     stack = AsyncExitStack()
     try:
         redis = Redis.from_url(settings.redis_url.get_secret_value(), decode_responses=True)
         stack.push_async_callback(redis.aclose)
         engine = make_engine(settings)
         stack.push_async_callback(engine.dispose)
+        graphs = await stack.enter_async_context(open_graph_storage(settings))
         limiter = RedisRateLimiter(
             redis,
             global_per_second=settings.telegram_global_rate_per_second,
@@ -82,6 +84,7 @@ async def open_worker_deps(settings: Settings) -> WorkerDeps:
             client=client,
             sitemaps=RedisSitemapCache(redis, ttl_days=settings.sitemap_ttl_days),
             alerts=alerts,
+            graphs=graphs,
         )
         return WorkerDeps(
             runtime,

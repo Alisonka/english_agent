@@ -50,7 +50,8 @@ from english_agent.practice import deliver_review_day
 from english_agent.profile import current_reflection, weak_points_for_topic
 from english_agent.progression import NextStep, TopicProgress, is_done, reteach_candidate, topic_progress
 from english_agent.research.sitemaps import SitemapCache
-from english_agent.session_runner import run_topic_session
+from english_agent.session_runner import RunThread, run_topic_session
+from english_agent.storage.graphs import GraphStorage
 from english_agent.storage.repositories import Stores, open_stores
 from english_agent.telegram.render import render_cheat_sheet, render_step
 from english_agent.telegram.sender import Sender, TelegramError, TelegramForbiddenError, make_bot
@@ -82,6 +83,7 @@ class Runtime:
     client: AsyncAnthropic | None = None  # None: each generation opens its own
     sitemaps: SitemapCache | None = None  # None: sitemaps cached on disk
     alerts: Alerter | None = None  # None: problems are only logged
+    graphs: GraphStorage | None = None  # None: a content run that fails keeps no progress
 
 
 def resolve_cefr(explicit: str | None, learner: LearnerRecord | None, default: Cefr) -> Cefr:
@@ -132,6 +134,7 @@ async def ensure_content(
     if outcome == "busy":
         return None
     log.info("writing the topic %s (%s), attempt %d", topic.id, cefr, record.attempts)
+    thread = RunThread(runtime.graphs.saver, record.id, earlier=record.run) if runtime.graphs is not None else None
     session = await run_topic_session(
         topic,
         settings,
@@ -140,14 +143,19 @@ async def ensure_content(
         client=runtime.client,
         sitemaps=runtime.sitemaps,
         steps=steps,
+        thread=thread,
     )
     log.info("topic %s (%s) run: %s", topic.id, cefr, session.report.summary())
     if session.content is None:
         reason = session.report.error or "the topic could not be written"
         # A run the model's absence ended before its first call is no attempt at the topic: an outage
         # or a spent budget must not use up the attempts after which a topic is skipped for good.
-        return await stores.contents.fail(record.id, reason, run=session.report, attempted=not session.never_started)
-    return await stores.contents.finish(record.id, session.content, run=session.report)
+        stored = await stores.contents.fail(record.id, reason, run=session.report, attempted=not session.never_started)
+    else:
+        stored = await stores.contents.finish(record.id, session.content, run=session.report)
+    if thread is not None and (session.content is not None or session.start_over):
+        await thread.forget()  # only once the content is stored: a worker that dies before that loses nothing
+    return stored
 
 
 ORDERS_PER_RUN = 3  # ordered lessons written per run of the job (each one is a full content run)

@@ -38,7 +38,10 @@ SCHEMA_VERSIONS: dict[str, int] = {
     # The Critic (models/review.py) and the content run report (models/run.py).
     "step_review": 1,
     "summary_review": 1,
-    "content_run": 1,
+    "content_run": 2,  # v2: resumed
+    # A content run's saved progress (session_runner.py `_RunState`), in LangGraph's checkpoint tables.
+    # Bumping it drops the progress of unfinished runs: their next attempt starts over.
+    "content_run_state": 1,
     # Storage records (models/storage.py); the table shapes themselves are versioned by Alembic.
     "learner_record": 4,  # v2: schedule (timezone, send times, quiz delay), started_on, is_active, paused_at;
     # v3: goal, interests; v4: digest_sent_on

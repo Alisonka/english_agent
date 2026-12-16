@@ -86,7 +86,8 @@ services:
 
   migrate:
     <<: *app
-    command: ["alembic", "upgrade", "head"]
+    # LangGraph creates its own tables, outside a transaction, before Alembic's migrations use them.
+    command: ["sh", "-c", "python -m english_agent.storage setup-graphs && alembic upgrade head"]
     depends_on:
       postgres:
         condition: service_healthy
