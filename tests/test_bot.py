@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText, SendMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.memory import InMemoryStore
 
 from conftest import lesson_payload
 from english_agent.bot import handlers
@@ -339,7 +340,7 @@ async def test_forget_erases_what_the_graphs_saved_before_the_learner() -> None:
         async def erase_learner(self, learner_id: int) -> None:
             erased.append((learner_id, "42" in bot.learners.by_chat))
 
-    bot = Harness(graphs=Graphs(InMemorySaver()))
+    bot = Harness(graphs=Graphs(InMemorySaver(), InMemoryStore()))
     await bot.text("/start")
     learner = bot.learners.by_chat["42"]
 

@@ -23,7 +23,8 @@ from english_agent.research.sitemaps import RedisSitemapCache
 from english_agent.srs import make_scheduler
 from english_agent.storage.db import make_engine, make_session_factory
 from english_agent.storage.graphs import open_graph_storage
-from english_agent.storage.repositories import EvidenceRepo, KnowledgeRepo, MentorMemoryRepo, PlanRepo, sql_stores
+from english_agent.storage.memory import MentorMemoryRepo
+from english_agent.storage.repositories import EvidenceRepo, KnowledgeRepo, PlanRepo, sql_stores
 from english_agent.telegram.sender import Sender, make_bot
 from english_agent.telegram.throttle import RedisRateLimiter
 from english_agent.tracing import instrument_engine
@@ -93,7 +94,7 @@ async def open_worker_deps(settings: Settings) -> WorkerDeps:
             reflect=make_reflector(settings, client),
             arbiter=make_arbiter(settings, client),
             mentor=MentorRepos(
-                memory=MentorMemoryRepo(sessions),
+                memory=MentorMemoryRepo(graphs.store, EvidenceRepo(sessions)),
                 knowledge=KnowledgeRepo(sessions, scheduler),
                 evidence=EvidenceRepo(sessions),
                 plans=PlanRepo(sessions),

@@ -628,6 +628,7 @@ class _Session:
                 reason=str(arguments.get("reason", ""))[:500],
                 evidence_ids=[int(i) for i in arguments.get("evidence_ids") or []],
                 expectation=expectation,
+                now=self.now,
             )
         except (ValidationError, InvalidCitationsError, ValueError) as error:
             raise ToolError(f"journal entry refused: {error}") from error

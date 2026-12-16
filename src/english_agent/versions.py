@@ -73,9 +73,10 @@ SCHEMA_VERSIONS: dict[str, int] = {
     "day_plan_record": 1,
     "topic_mark": 1,  # storage/orm.py TopicMarkRow: a topic credited by placement or confirmed by an exam
     # The Mentor's memory (models/mentor.py): journal with checkable expectations, hypotheses, dossier.
-    "journal_entry": 1,
-    "hypothesis": 1,
-    "dossier": 1,
+    # v2: documents of LangGraph's store (storage/memory.py) with ids counted per learner.
+    "journal_entry": 2,
+    "hypothesis": 2,
+    "dossier": 2,
     "card_record": 2,  # v2: last_reviewed_at, reviews
     "review_log_record": 3,  # v2: source_ref; v3: payload.before (the card before the rating)
     "practice_delivery_record": 2,  # v2: payload (the day's assembled practice set)

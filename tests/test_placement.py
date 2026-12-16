@@ -11,9 +11,8 @@ from english_agent.knowledge import LEVEL_DIFFICULTY
 from english_agent.models.topic import TopicContent
 from english_agent.placement import MAX_QUESTIONS, MIN_QUESTIONS, UNAVAILABLE, place, start_placement
 from english_agent.storage import Stores
-from english_agent.storage.graphs import GraphStorage
 from english_agent.telegram.sender import TelegramError
-from fakes import FakeExams, FakeKnowledge, fake_stores
+from fakes import FakeExams, FakeKnowledge, fake_graphs, fake_stores
 from telegram_fake import FakeTelegram, fake_sender
 
 DAY = date(2026, 11, 20)
@@ -95,7 +94,7 @@ async def test_the_exam_waits_for_each_answer_and_survives_repeats_failures_and_
     exam = await start_placement(stores, sender, learner, DAY, "k")
     assert exam is not None
     saver = InMemorySaver()
-    graphs = GraphStorage(saver)
+    graphs = fake_graphs(saver)
 
     async def answer() -> None:
         poll_id = next(pid for pid, poll in exams.polls.items() if not poll[2])
@@ -114,7 +113,7 @@ async def test_the_exam_waits_for_each_answer_and_survives_repeats_failures_and_
     assert len(exams.polls) == 2
 
     await answer()
-    lost = GraphStorage(InMemorySaver())  # an exam started before the deploy has no thread
+    lost = fake_graphs()  # an exam started before the deploy has no thread
     assert await continue_exam(stores, sender, exam.id, None, graphs=lost) == "asked"
     while exams.exams[exam.id].state == "running":
         await answer()

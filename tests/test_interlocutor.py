@@ -12,8 +12,7 @@ from english_agent.llm import AssistantTurn, ToolCall
 from english_agent.models.lesson import Lesson
 from english_agent.models.storage import LearnerRecord
 from english_agent.storage import Stores
-from english_agent.storage.graphs import GraphStorage
-from fakes import FakeEvidence, ScriptedLLM, fake_stores
+from fakes import FakeEvidence, ScriptedLLM, fake_graphs, fake_stores
 
 NOW = datetime(2026, 11, 19, 12, 0, tzinfo=UTC)
 
@@ -97,7 +96,7 @@ async def test_off_topic_empty_and_over_the_limit() -> None:
 
 async def test_a_follow_up_sees_todays_earlier_exchange_and_tomorrow_starts_clean() -> None:
     stores, learner = await learner_with_a_lesson()
-    graphs = GraphStorage(InMemorySaver())
+    graphs = fake_graphs()
 
     async def brief_of(text: str, answer: str, now: datetime) -> str:
         llm = ScriptedLLM(
@@ -117,7 +116,7 @@ async def test_a_follow_up_sees_todays_earlier_exchange_and_tomorrow_starts_clea
 async def test_erasing_a_learner_deletes_their_conversation_and_nobody_elses() -> None:
     stores, learner = await learner_with_a_lesson()
     saver = InMemorySaver()
-    graphs = GraphStorage(saver)
+    graphs = fake_graphs(saver)
     other = learner.model_copy(update={"id": learner.id + 1})
     for asker in (learner, other):
         llm = ScriptedLLM([call("submit_answer", {"scope": "off_topic"})])
