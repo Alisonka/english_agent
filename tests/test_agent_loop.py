@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
 from opentelemetry.trace import Span
 
 from english_agent.llm import AssistantTurn, ToolCall, Usage
@@ -91,6 +93,30 @@ async def test_parallel_calls_run_at_once_and_keep_their_order() -> None:
 
     assert result == "ok"
     assert tool_results(messages) == ["b", "a"]
+
+
+async def test_inside_a_checkpointed_graph_the_loop_stores_nothing() -> None:
+    class Outer(TypedDict, total=False):
+        result: str
+
+    async def agent(state: Outer) -> Outer:
+        llm = ScriptedLLM([calls("read"), calls("done")])
+        messages: list[dict[str, Any]] = [{"role": "user", "content": "private words"}]
+        result, _ = await run_tool_loop(llm, messages, [], echo, max_steps=3, nudge=NUDGE)
+        return {"result": str(result)}
+
+    graph = StateGraph(Outer)
+    graph.add_node("agent", agent)
+    graph.add_edge(START, "agent")
+    graph.add_edge("agent", END)
+    saver = InMemorySaver()
+
+    final = await graph.compile(checkpointer=saver).ainvoke({}, {"configurable": {"thread_id": "t"}})
+
+    assert final["result"] == "done at 2"
+    stored = [checkpoint async for checkpoint in saver.alist({"configurable": {"thread_id": "t"}})]
+    assert stored and {checkpoint.config["configurable"]["checkpoint_ns"] for checkpoint in stored} == {""}
+    assert "private words" not in repr(stored)
 
 
 async def test_metered_llm_stops_at_the_call_limit() -> None:

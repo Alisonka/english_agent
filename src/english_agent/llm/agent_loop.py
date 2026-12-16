@@ -1,10 +1,12 @@
 """The tool loop every agent runs, and the one budget every model call is charged to.
 
-    messages -> model turn -> tool calls (validated and executed by a handler) -> results -> again
+    model -> tools (validated and executed by a handler) -> model -> ... -> END
+          -> nudge (the model answered in prose)         -> model
 
-The handler owns the agent's rules; the loop owns what is the same for all of them: the step cap,
-the reminder when the model answers in prose, turning a `ToolError` into a tool result the model
-can act on, one span per tool call, and (optionally) running a turn's independent calls at once.
+The loop is a LangGraph graph, compiled once and shared by every agent. The handler owns the
+agent's rules; the graph owns what is the same for all of them: the step cap, the reminder when the
+model answers in prose, turning a `ToolError` into a tool result the model can act on, one span per
+tool call, and (optionally) running a turn's independent calls at once.
 A `Budget` caps model calls, cost, subagent calls and wall time across a whole session, including
 the calls made inside its subagents.
 """
@@ -13,11 +15,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import operator
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any, Literal, TypedDict
 
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.runtime import Runtime
 from opentelemetry.trace import Span, Status, StatusCode
 
 from english_agent.llm.base import AssistantTurn, ChatLLM, LLMError, LLMStopped, ToolCall
@@ -129,6 +135,83 @@ async def _run_call(handle: ToolHandler, call: ToolCall, step: int, step_attribu
             return {"error": str(error)}
 
 
+@dataclass(frozen=True)
+class _Loop:
+    """What one run of the loop works with: the graph's context, never part of its state."""
+
+    llm: ChatLLM
+    tools: list[dict[str, Any]]
+    handle: ToolHandler
+    max_steps: int
+    nudge: str
+    step_attribute: str
+    parallel: bool
+
+
+class _LoopState(TypedDict):
+    messages: Annotated[list[dict[str, Any]], operator.add]
+    step: int
+    calls: list[ToolCall]  # what the latest turn asked for
+    finish: Finish[Any] | None
+
+
+async def _ask_model(state: _LoopState, runtime: Runtime[_Loop]) -> dict[str, Any]:
+    turn = await runtime.context.llm.chat(state["messages"], runtime.context.tools)
+    return {"messages": [turn.to_message()], "calls": turn.tool_calls, "step": state["step"] + 1}
+
+
+async def _run_tools(state: _LoopState, runtime: Runtime[_Loop]) -> dict[str, Any]:
+    loop, calls = runtime.context, state["calls"]
+
+    async def run(call: ToolCall) -> Any:
+        return await _run_call(loop.handle, call, state["step"], loop.step_attribute)
+
+    outcomes: list[Any] = []
+    if loop.parallel:
+        outcomes.extend(await asyncio.gather(*(run(call) for call in calls)))
+    else:
+        for call in calls:
+            outcomes.append(await run(call))
+            if isinstance(outcomes[-1], Finish):
+                break  # the calls after it are not made
+    return {
+        "messages": [
+            tool_message(call, outcome)
+            for call, outcome in zip(calls, outcomes, strict=False)
+            if not isinstance(outcome, Finish)
+        ],
+        "finish": next((outcome for outcome in outcomes if isinstance(outcome, Finish)), None),
+    }
+
+
+async def _remind(state: _LoopState, runtime: Runtime[_Loop]) -> dict[str, Any]:
+    return {"messages": [{"role": "user", "content": runtime.context.nudge}]}
+
+
+def _after_model(state: _LoopState) -> Literal["tools", "nudge"]:
+    return "tools" if state["calls"] else "nudge"
+
+
+def _after_turn(state: _LoopState, runtime: Runtime[_Loop]) -> str:
+    return END if state["finish"] is not None or state["step"] >= runtime.context.max_steps else "model"
+
+
+def _tool_loop() -> CompiledStateGraph[_LoopState, _Loop, _LoopState, _LoopState]:
+    graph = StateGraph(_LoopState, context_schema=_Loop)
+    graph.add_node("model", _ask_model)
+    graph.add_node("tools", _run_tools)
+    graph.add_node("nudge", _remind)
+    graph.add_edge(START, "model")
+    graph.add_conditional_edges("model", _after_model, ["tools", "nudge"])
+    graph.add_conditional_edges("tools", _after_turn, ["model", END])
+    graph.add_conditional_edges("nudge", _after_turn, ["model", END])
+    # checkpointer=False: inside a graph that has one, the loop would inherit it and store its transcript.
+    return graph.compile(checkpointer=False, name="tool_loop")
+
+
+_TOOL_LOOP = _tool_loop()
+
+
 async def run_tool_loop[T](
     llm: ChatLLM,
     messages: list[dict[str, Any]],
@@ -146,29 +229,13 @@ async def run_tool_loop[T](
     calls run concurrently (for independent reads); their results still go back in the turn's order,
     and a `Finish` among them wins once the others are done.
     """
-    for step in range(1, max_steps + 1):
-        turn = await llm.chat(messages, tools)
-        messages.append(turn.to_message())
-        if not turn.tool_calls:
-            messages.append({"role": "user", "content": nudge})
-            continue
-        if parallel:
-            outcomes = await asyncio.gather(
-                *(_run_call(handle, call, step, step_attribute) for call in turn.tool_calls)
-            )
-            finished = next((outcome for outcome in outcomes if isinstance(outcome, Finish)), None)
-            if finished is not None:
-                return finished.value, step
-            messages.extend(
-                tool_message(call, outcome) for call, outcome in zip(turn.tool_calls, outcomes, strict=True)
-            )
-            continue
-        for call in turn.tool_calls:
-            outcome = await _run_call(handle, call, step, step_attribute)
-            if isinstance(outcome, Finish):
-                return outcome.value, step
-            messages.append(tool_message(call, outcome))
-    return None, max_steps
+    final = await _TOOL_LOOP.ainvoke(
+        {"messages": messages, "step": 0, "calls": [], "finish": None},
+        context=_Loop(llm, tools, handle, max_steps, nudge, step_attribute, parallel),
+    )
+    messages[:] = final["messages"]
+    finish = final["finish"]
+    return (finish.value if finish is not None else None), final["step"]
 
 
 async def run_subagent[T](budget: Budget, name: str, run: Callable[[], Awaitable[T]]) -> T:
